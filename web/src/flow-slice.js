@@ -66,12 +66,16 @@ export class FlowSlice {
     this.frame.renderOrder = 3;
     this.mesh.add(this.frame);
     this.lastBounds = null;
+    this.lastMetric = null;
+    this.lastPairKey = null;
     this.hasData = false;
   }
 
   clear() {
     this.hasData = false;
     this.lastBounds = null;
+    this.lastMetric = null;
+    this.lastPairKey = null;
     this.group.visible = false;
   }
 
@@ -82,6 +86,9 @@ export class FlowSlice {
   applyResult(result) {
     if (!result?.rgba || !result.width || !result.height) {
       this.hasData = false;
+      this.lastBounds = null;
+      this.lastMetric = null;
+      this.lastPairKey = null;
       this.group.visible = false;
       return;
     }
@@ -100,6 +107,8 @@ export class FlowSlice {
     }
     this.texture.needsUpdate = true;
     this.lastBounds = bounds;
+    this.lastMetric = result.metric ?? null;
+    this.lastPairKey = result.pairKey ?? null;
     this.hasData = true;
 
     // Position and orient PlaneGeometry (local +X = texture U, local +Y = texture V)

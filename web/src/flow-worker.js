@@ -43,7 +43,7 @@ function colorVorticity(val, out, offset) {
 
 function computeSlice(req) {
   if (!sampler?.grid || !sampler?.spec) return null;
-  const { axis = 'x', position = 0, metric = 'speed', refSpeedMps = 50 } = req;
+  const { axis = 'x', position = 0, metric = 'speed', refSpeedMps = 50, pairKey = null } = req;
   const { shape: [nx, ny, nz], min, max } = sampler.spec;
   const dx = (max[0] - min[0]) / (nx - 1);
   const dy = (max[1] - min[1]) / (ny - 1);
@@ -61,12 +61,36 @@ function computeSlice(req) {
     width = ny; height = nx;
     bounds = { uMin: -max[1], uMax: -min[1], vMin: -max[0], vMax: -min[0] };
   }
-  const rgba = new Uint8Array(width * height * 4);
   const clampedPos = axis === 'x'
     ? Math.max(-max[1] + 1e-4, Math.min(-min[1] - 1e-4, position))
     : axis === 'z'
       ? Math.max(-max[0] + 1e-4, Math.min(-min[0] - 1e-4, position))
       : Math.max(min[2] + 0.006, Math.min(max[2] + 0.004, position));
+
+  if (metric === 'delta') {
+    const samples = new Float32Array(width * height);
+    const validMask = new Uint8Array(width * height);
+    for (let iv = 0; iv < height; iv++) {
+      const fv = iv / Math.max(1, height - 1);
+      const vCoord = bounds.vMin + fv * (bounds.vMax - bounds.vMin);
+      for (let iu = 0; iu < width; iu++) {
+        const fu = iu / Math.max(1, width - 1);
+        const uCoord = bounds.uMin + fu * (bounds.uMax - bounds.uMin);
+        let dispX, dispY, dispZ;
+        if (axis === 'x') { dispX = clampedPos; dispY = vCoord; dispZ = uCoord; }
+        else if (axis === 'z') { dispX = uCoord; dispY = vCoord; dispZ = clampedPos; }
+        else { dispX = uCoord; dispY = clampedPos; dispZ = vCoord; }
+        const idx = iv * width + iu;
+        if (sampler.sampleRaw(-dispZ, -dispX, dispY - 0.005, _v0, sampler.grid, true)) {
+          samples[idx] = _v0.length();
+          validMask[idx] = 1;
+        }
+      }
+    }
+    return { axis, position: clampedPos, requestedPosition: position, metric, width, height, bounds, samples, validMask, pairKey };
+  }
+
+  const rgba = new Uint8Array(width * height * 4);
 
   for (let iv = 0; iv < height; iv++) {
     const fv = iv / Math.max(1, height - 1);
@@ -106,7 +130,7 @@ function computeSlice(req) {
       }
     }
   }
-  return { axis, position: clampedPos, metric, width, height, bounds, rgba };
+  return { axis, position: clampedPos, requestedPosition: position, metric, width, height, bounds, rgba };
 }
 
 function sampleNearWallDisplay(dispX, dispY, dispZ, out) {
@@ -339,6 +363,14 @@ function composeField(message) {
   Object.assign(sampler, { grid: velocity, mask, spec: message.grid });
 }
 
+function sliceTransfers(slice) {
+  const list = [];
+  if (slice?.rgba) list.push(slice.rgba.buffer);
+  if (slice?.samples) list.push(slice.samples.buffer);
+  if (slice?.validMask) list.push(slice.validMask.buffer);
+  return list;
+}
+
 self.onmessage = ({ data: message }) => {
   try {
     if (message.type === 'init') { initialize(message); return; }
@@ -346,7 +378,7 @@ self.onmessage = ({ data: message }) => {
       const slice = computeSlice(message.slice);
       self.postMessage(
         { type: 'sliceResult', id: message.id, slice },
-        slice?.rgba ? [slice.rgba.buffer] : [],
+        sliceTransfers(slice),
       );
       return;
     }
@@ -378,7 +410,7 @@ self.onmessage = ({ data: message }) => {
     if (smoke) {
       for (const array of Object.values(smoke.attributes)) transfers.push(array.buffer);
     }
-    if (slice?.rgba) transfers.push(slice.rgba.buffer);
+    if (slice) transfers.push(...sliceTransfers(slice));
     self.postMessage({ type: 'result', id: message.id, key: message.key, layers, smoke, slice, cachedKeys: [...fields.keys()],
       workerMs: performance.now() - start }, transfers);
   } catch (error) {

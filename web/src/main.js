@@ -2,21 +2,17 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
-import { cachedArrayBuffer, hasCachedAsset } from './asset-cache.js';
-import { bindRig, applyRig, inspectRig } from './rig.js';
-import { FlowLayer, makeFlowMaterial } from './flow-tracing.js';
-import { FlowCatalog, selectCoverage } from './flow-catalog.js';
+import { hasCachedAsset } from './asset-cache.js';
+import { applyRig, inspectRig } from './rig.js';
+import { makeFlowMaterial } from './flow-tracing.js';
+import { selectCoverage } from './flow-catalog.js';
 import { captureCondition, resolveRelativeWind } from './flow-condition.js';
-import { FlowJobs } from './flow-jobs.js';
-import { FlowPreview } from './flow-preview.js';
-import { FlowSlice } from './flow-slice.js';
-import { FlowSmoke } from './flow-smoke.js';
-import { FlowProbe } from './flow-probe.js';
-import { computeCalibratedForces } from './aero-forces-calc.js';
+import { createProbeController } from './probe-controller.js';
+import { createSliceCoordinator } from './slice-coordinator.js';
 import { AeroCompare, CurtainCompare } from './aero-compare.js';
 import { F1_SCENARIOS } from './scenarios.js';
 import { ShowroomTour } from './showroom-tour.js';
-import { capturePhoto2K } from './photo-capture.js';
+import { capturePhoto2K, getPhotoOptions, resolvePhotoDimensions } from './photo-capture.js';
 import { AeroAudio } from './aero-audio.js';
 import { AeroHotspots } from './hotspots.js';
 import { Environments, isTrackEnvironment } from './environments.js';
@@ -24,6 +20,21 @@ import { createSpaShadowGeometry } from './spa-scene.js';
 import { createMonzaShadowGeometry } from './monza-scene.js';
 import { createSilverstoneShadowGeometry } from './silverstone-scene.js';
 import { createMonacoShadowGeometry } from './monaco-scene.js';
+import {
+  DEFAULT_CONFIG, VALID_ENVS, drsEndpoint,
+  createStudioState, applyOperatingDefaults, hydrateSavedState, persistStudioState, createForcesMemo,
+} from './studio-state.js';
+import { bakeCustomPmrem, createIndoorContactShadow } from './materials.js';
+import { getModelUrl, disposeModel, parsePreparedCarModel } from './model-loader.js';
+import { VehicleSession } from './vehicle-session.js';
+import { decodeSnapshot } from './experiments.js';
+import {
+  createBaselineSnapshot,
+  formatBaselineLabel,
+  formatCurrentLabel,
+  applyCurtainLabels,
+  createExperimentController,
+} from './experiment-controller.js';
 import { computeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
@@ -31,117 +42,37 @@ THREE.Mesh.prototype.raycast = acceleratedRaycast;
 const $ = id => document.getElementById(id);
 const viewport = $('viewport');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-const DEFAULT_GROUND_SPEED = 180;
-const drsEndpoint = value => Number.isFinite(value) && value >= .5 ? 1 : 0;
-const DEFAULT_CONFIG = Object.freeze({
-  model: 'rb16b',
-  environment: 'wind',
-  view: 'hero',
-  freeMode: false,
-  drs: 0,
-  drsCurrent: 0,
-  steer: 0,
-  ambientWindMps: 0,
-  speed: DEFAULT_GROUND_SPEED,
-  windAngle: 0,
-  effWindAngle: 0,
-  spin: 0,
-  groundSpeed: DEFAULT_GROUND_SPEED,
-  wheelRpm: 0,
-  wheelSpeedMps: DEFAULT_GROUND_SPEED / 3.6,
-  flow: true,
-  flowDensity: 100,
-  autoHide: false,
-});
-
-const state = {
-  ...DEFAULT_CONFIG,
-  panel: null,
-  autoHidden: false,
-  manualHidden: false,
-};
-
-function applyOperatingDefaults({ includeFlow = false } = {}) {
-  Object.assign(state, {
-    drs: DEFAULT_CONFIG.drs,
-    drsCurrent: DEFAULT_CONFIG.drsCurrent,
-    steer: DEFAULT_CONFIG.steer,
-    ambientWindMps: 0,
-    speed: DEFAULT_CONFIG.speed,
-    windAngle: DEFAULT_CONFIG.windAngle,
-    effWindAngle: DEFAULT_CONFIG.effWindAngle,
-    spin: DEFAULT_CONFIG.spin,
-    groundSpeed: DEFAULT_CONFIG.groundSpeed,
-    wheelRpm: DEFAULT_CONFIG.wheelRpm,
-    wheelSpeedMps: DEFAULT_CONFIG.wheelSpeedMps,
-    flowDensity: DEFAULT_CONFIG.flowDensity,
-    ...(includeFlow ? { flow: DEFAULT_CONFIG.flow } : {}),
-  });
-}
-
-const STORAGE_KEY = 'aero-studio:config:v3';
-const VALID_ENVS = new Set(['studio', 'wind', 'eau-rouge', 'monza', 'silverstone', 'monaco']);
-const VALID_VIEWS = new Set(['hero', 'front', 'side', 'drs', 'floor']);
+const state = createStudioState();
 let persistenceReady = false;
-let savedCameraPose = null;
+let persistenceSuppressed = false;
+let savedCameraPose = hydrateSavedState(state);
 let cameraSaveTimer = 0;
 
-function isVec3(v) {
-  return Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+const initialHashSnapshot = decodeSnapshot(window.location.hash);
+if (initialHashSnapshot) {
+  persistenceSuppressed = true;
+  Object.assign(state, initialHashSnapshot.state);
+  state.ambientWindMps = 0;
+  state.drsCurrent = state.drs;
+  state.wheelSpeedMps = state.groundSpeed / 3.6;
+  if (initialHashSnapshot.cameraPose) {
+    savedCameraPose = {
+      environment: state.environment,
+      position: initialHashSnapshot.cameraPose.position.slice(),
+      target: initialHashSnapshot.cameraPose.target.slice(),
+    };
+  } else {
+    savedCameraPose = null;
+  }
 }
 
-function hydrateSavedState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return;
-    const saved = JSON.parse(raw);
-    if (!saved || typeof saved !== 'object') return;
-    if (typeof saved.model === 'string' && saved.model) state.model = saved.model;
-    if (VALID_ENVS.has(saved.environment)) state.environment = saved.environment;
-    if (VALID_VIEWS.has(saved.view)) state.view = saved.view;
-    if (typeof saved.freeMode === 'boolean') state.freeMode = saved.freeMode;
-    state.ambientWindMps = 0;
-    if (Number.isFinite(saved.windAngle)) state.windAngle = THREE.MathUtils.clamp(saved.windAngle, -90, 90);
-    if (Number.isFinite(saved.groundSpeed)) state.groundSpeed = THREE.MathUtils.clamp(saved.groundSpeed, 0, 350);
-    state.drs = drsEndpoint(saved.drs);
-    if (Number.isFinite(saved.steer)) state.steer = THREE.MathUtils.clamp(saved.steer, -18, 18);
-    if (typeof saved.flow === 'boolean') state.flow = saved.flow;
-    if (Number.isFinite(saved.flowDensity)) state.flowDensity = THREE.MathUtils.clamp(saved.flowDensity, 0, 150);
-    if (typeof saved.autoHide === 'boolean') state.autoHide = saved.autoHide;
-    state.drsCurrent = state.drs;
-    state.wheelSpeedMps = state.groundSpeed / 3.6;
-    const cp = saved.cameraPose;
-    if (cp && cp.environment === state.environment && isVec3(cp.position) && isVec3(cp.target)) {
-      const dist = Math.hypot(cp.position[0] - cp.target[0], cp.position[1] - cp.target[1], cp.position[2] - cp.target[2]);
-      if (dist > 0.25 && dist < 200) {
-        savedCameraPose = {
-          environment: cp.environment,
-          position: cp.position.slice(),
-          target: cp.target.slice(),
-        };
-      }
-    }
-  } catch {}
+function releasePersistenceGuard() {
+  persistenceSuppressed = false;
 }
 
 function saveState() {
-  if (!persistenceReady) return;
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      model: state.model,
-      environment: state.environment,
-      view: state.view,
-      freeMode: state.freeMode,
-      windAngle: state.windAngle,
-      groundSpeed: state.groundSpeed,
-      drs: state.drs,
-      steer: state.steer,
-      flow: state.flow,
-      flowDensity: state.flowDensity,
-      autoHide: state.autoHide,
-      cameraPose: savedCameraPose && savedCameraPose.environment === state.environment ? savedCameraPose : null,
-    }));
-  } catch {}
+  if (!persistenceReady || persistenceSuppressed) return;
+  persistStudioState(state, savedCameraPose);
 }
 
 function captureCameraPose() {
@@ -168,9 +99,12 @@ function scheduleCameraPoseSave() {
   }, 220);
 }
 
-hydrateSavedState();
-
-let rig, currentModel, configs, loadSerial = 0, transition = null;
+let mainSession = null, peerSession = null, configs, loadSerial = 0, transition = null;
+let mainLoadAbort = null, peerLoadAbort = null, lastFailedModelId = null;
+const getMainRig = () => mainSession?.rig ?? null;
+const getMainModel = () => mainSession?.model ?? null;
+const getMainCatalog = () => mainSession?.catalog ?? null;
+const isStillCondition = () => state.speed <= 0 && state.wheelSpeedMps <= 0;
 let lastTime = performance.now(), statsTime = lastTime, frameCount = 0, fps = 0;
 let wasNarrow = innerWidth <= 620;
 
@@ -191,86 +125,6 @@ renderer.shadowMap.needsUpdate = true;
 viewport.appendChild(renderer.domElement);
 renderer.domElement.setAttribute('aria-label', '赛车三维自由观察视图：拖动以自身视角转向，右键平移，滚轮进退，WASD与QE移动，双击车身聚焦');
 
-function bakeCustomPmrem(pmrem, kind) {
-  const envScene = new THREE.Scene();
-  const disposables = [];
-  const addMesh = (geo, mat, pos, lookAtOrigin = false) => {
-    const mesh = new THREE.Mesh(geo, mat);
-    if (pos) mesh.position.set(...pos);
-    if (lookAtOrigin) mesh.lookAt(0, 0, 0);
-    envScene.add(mesh);
-    disposables.push(geo, mat);
-    return mesh;
-  };
-  if (kind === 'studio') {
-    addMesh(
-      new THREE.SphereGeometry(22, 32, 16),
-      new THREE.MeshBasicMaterial({ color: '#d9dde2', side: THREE.BackSide, toneMapped: false }),
-    );
-    // Overhead softbox (6 x 2.5 m, HDR x8.0)
-    addMesh(
-      new THREE.PlaneGeometry(6, 2.5),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(8, 8, 8), side: THREE.DoubleSide, toneMapped: false }),
-      [0, 7.5, 0],
-      true,
-    );
-    // Left & right vertical strip lights (0.6 x 4 m, HDR x4.0)
-    for (const side of [-1, 1]) {
-      const strip = addMesh(
-        new THREE.PlaneGeometry(0.6, 4),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 4, 4), side: THREE.DoubleSide, toneMapped: false }),
-        [side * 8.5, 2.8, 1.5],
-      );
-      strip.lookAt(0, 2.8, 1.5);
-    }
-    // Rear horizon strip light (10 x 0.35 m, HDR x2.5)
-    const horizon = addMesh(
-      new THREE.PlaneGeometry(10, 0.35),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(2.5, 2.5, 2.5), side: THREE.DoubleSide, toneMapped: false }),
-      [0, 1.3, -9.5],
-    );
-    horizon.lookAt(0, 1.3, 0);
-    // Grounded bounce floor card
-    const groundCard = addMesh(
-      new THREE.PlaneGeometry(28, 28),
-      new THREE.MeshBasicMaterial({ color: '#9aa2ac', side: THREE.DoubleSide, toneMapped: false }),
-      [0, -2.5, 0],
-    );
-    groundCard.rotation.x = -Math.PI / 2;
-  } else {
-    addMesh(
-      new THREE.SphereGeometry(22, 32, 16),
-      new THREE.MeshBasicMaterial({ color: '#14191e', side: THREE.BackSide, toneMapped: false }),
-    );
-    // Twin Z-axis cool-white overhead tunnel light banks (0.45 x 12 m, #e8f0ff x5.0)
-    for (const side of [-1, 1]) {
-      const bank = addMesh(
-        new THREE.PlaneGeometry(0.45, 12),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(0.91 * 5, 0.94 * 5, 1.0 * 5), side: THREE.DoubleSide, toneMapped: false }),
-        [side * 3.6, 7.0, 0],
-      );
-      bank.rotation.x = Math.PI / 2;
-    }
-    // Subtle center spine strip for crisp canopy/nose highlight
-    const centerStrip = addMesh(
-      new THREE.PlaneGeometry(0.25, 10),
-      new THREE.MeshBasicMaterial({ color: new THREE.Color(0.86 * 2.8, 0.91 * 2.8, 1.0 * 2.8), side: THREE.DoubleSide, toneMapped: false }),
-      [0, 8.2, 0],
-    );
-    centerStrip.rotation.x = Math.PI / 2;
-    // Floor reflection deck
-    const deck = addMesh(
-      new THREE.PlaneGeometry(28, 28),
-      new THREE.MeshBasicMaterial({ color: '#20262c', side: THREE.DoubleSide, toneMapped: false }),
-      [0, -2.5, 0],
-    );
-    deck.rotation.x = -Math.PI / 2;
-  }
-  const target = pmrem.fromScene(envScene, 0.02);
-  for (const d of disposables) d.dispose();
-  return target;
-}
-
 const pmrem = new THREE.PMREMGenerator(renderer);
 const studioEnvTarget = bakeCustomPmrem(pmrem, 'studio');
 const windEnvTarget = bakeCustomPmrem(pmrem, 'wind');
@@ -282,27 +136,71 @@ const worlds = new Environments(renderer, {
   studio: studioEnvTarget.texture,
   wind: windEnvTarget.texture,
 });
-function updateFlowStatus(message) {
+const VALID_STATUS_TONES = new Set(['ready', 'approx', 'idle', 'loading', 'error']);
+let lastFlowStatusMessage = '';
+let lastFlowStatusTone = 'idle';
+
+function updateFlowDetail(message = lastFlowStatusMessage, tone = lastFlowStatusTone) {
+  const detailEl = $('flow-detail');
+  if (!detailEl) return;
+  if (isStillCondition()) {
+    detailEl.textContent = '静止 · 来流与车轮均为 0 · 当前无流场求解';
+    return;
+  }
+  if (!state.flow || state.flowDensity <= 0) {
+    detailEl.textContent = '流线已隐藏 · 当前未渲染流场';
+    return;
+  }
+  if (tone === 'loading') {
+    detailEl.textContent = `${message || '正在加载或计算流场…'} · ${state.model.toUpperCase()}`;
+    return;
+  }
+  if (tone === 'error') {
+    detailEl.textContent = `${message || '流场数据异常'} · 请重试`;
+    return;
+  }
+  const presented = mainSession?.jobs?.presented;
+  const catalog = mainSession?.catalog?.catalog;
+  if (!presented || !catalog || presented.condition?.model !== state.model) {
+    detailEl.textContent = '流场尚未就绪';
+    return;
+  }
+  const srcNodes = (presented.sources || []).map(s => catalog.byId.get(s.id)).filter(Boolean);
+  const allRefined = srcNodes.length > 0 && srcNodes.every(n => Boolean(n.refined));
+  const anyRefined = srcNodes.some(n => Boolean(n.refined));
+  const hasNodeForces = srcNodes.length > 0 && srcNodes.every(n => Boolean(n.forces));
+  const flowTier = presented.mode === 'exact'
+    ? (allRefined ? '精算主干实算' : '普通实算节点')
+    : presented.mode === 'interpolated'
+      ? (allRefined ? '精算区间插值' : anyRefined ? '混合区间插值' : '普通实算插值')
+      : presented.mode === 'synthesized'
+        ? (anyRefined ? '精算基底+多轴合成' : '粗网格+多轴合成')
+        : '未知来源';
+  const forces = readForces();
+  const forceTier = forces.downforceN !== null
+    ? (hasNodeForces && forces.rawDownforceN !== null ? 'F1 工程校准（含节点原始积分）' : 'F1 工程校准（合成/无单点积分）')
+    : '力值未就绪';
+  const nodeIds = srcNodes.map(n => n.id).join('+');
+  const lines = presented.lines ?? mainSession?.layers?.whole?.count ?? 0;
+  detailEl.textContent = `${state.model.toUpperCase()} · ${flowTier}${nodeIds ? ` [${nodeIds}]` : ''} · ${forceTier} · ${Math.round(state.speed)} km/h / ${state.windAngle > 0 ? '+' : ''}${state.windAngle}° / DRS ${Math.round(state.drsCurrent * 100)}%${lines ? ` · ${lines} 线` : ''}`;
+}
+
+function updateFlowStatus(message, tone) {
+  const resolvedTone = VALID_STATUS_TONES.has(tone) ? tone : 'idle';
+  lastFlowStatusMessage = message;
+  lastFlowStatusTone = resolvedTone;
   const statusEl = $('flow-status');
   if (statusEl && statusEl.textContent !== message) statusEl.textContent = message;
   const retryEl = $('flow-retry');
   if (retryEl) {
-    const showRetry = message.includes('暂不可用');
+    const showRetry = resolvedTone === 'error';
     if (retryEl.hidden === showRetry) retryEl.hidden = !showRetry;
   }
   const dotEl = $('flow-dot');
-  if (dotEl) {
-    const tone = message.includes('暂不可用') || message.includes('失败')
-      ? 'error'
-      : message.includes('正在')
-        ? 'loading'
-        : message.includes('组合近似')
-          ? 'approx'
-          : !state.flow || message.startsWith('静止 ·') || message.includes('暂无')
-            ? 'idle'
-            : 'ready';
-    if (dotEl.dataset.tone !== tone) dotEl.dataset.tone = tone;
+  if (dotEl && dotEl.dataset.tone !== resolvedTone) {
+    dotEl.dataset.tone = resolvedTone;
   }
+  updateFlowDetail(message, resolvedTone);
 }
 
 const carTurntable = new THREE.Group();
@@ -310,16 +208,9 @@ carTurntable.name = 'CAR_TURNTABLE';
 scene.add(carTurntable);
 
 const flowMaterial = makeFlowMaterial();
-const airflow = new FlowLayer(carTurntable, flowMaterial, 'CFD_FLOW');
-const underbody = new FlowLayer(carTurntable, flowMaterial, 'UNDERBODY_FLOW');
-const sidepod = new FlowLayer(carTurntable, flowMaterial, 'SIDEPOD_FLOW');
-const flowPreview = new FlowPreview(carTurntable, flowMaterial);
-const flowSlice = new FlowSlice(carTurntable);
-const flowSmoke = new FlowSmoke(carTurntable);
-const flowProbe = new FlowProbe(carTurntable, $('probe-readout'));
 const aeroAudio = new AeroAudio();
 const studioExt = {
-  flowStyle: 'lines', // 'lines' | 'smoke'
+  flowStyle: 'lines',
   smokeRakeX: 0,
   sliceEnabled: false,
   sliceAxis: 'x',
@@ -327,48 +218,143 @@ const studioExt = {
   sliceMetric: 'speed',
   photoWatermark: true,
 };
-const flowCatalog = new FlowCatalog(() => {
-  updateCoverageGuidance();
-  updateForcesDisplay();
-  if (isForcesPopoverOpen()) aeroCompare.render(flowCatalog, state);
+const mainForcesMemo = createForcesMemo();
+const peerForcesMemo = createForcesMemo();
+let primaryProbeIsPeer = false;
+let baselineState = null;
+let baselineSpin = 0;
+let pendingSnapshotProbe = null;
+
+function isPeerStillCondition() {
+  if (baselineState) return baselineState.speed <= 0 && baselineState.wheelSpeedMps <= 0;
+  return isStillCondition();
+}
+
+function getPeerEffectiveState() {
+  if (baselineState) {
+    return { ...baselineState, flow: state.flow, flowDensity: state.flowDensity };
+  }
+  return { ...state, model: peerSession?.carId };
+}
+
+function syncSliceMetricButtons(activeMetric) {
+  document.querySelectorAll('[data-slice-metric]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.sliceMetric === activeMetric));
+  });
+}
+
+const sliceCoord = createSliceCoordinator({
+  studioExt,
+  getMainSession: () => mainSession,
+  getPeerSession: () => peerSession,
+  getMainSpeedKmh: () => state.speed,
+  getPeerSpeedKmh: () => (baselineState ? baselineState.speed : state.speed),
+  isCurtainActive: () => Boolean(curtainCompare?.active),
+  isMainStill: () => isStillCondition(),
+  isPeerStill: () => isPeerStillCondition(),
+  legendEl: $('slice-delta-legend'),
+  onMetricChange: metric => syncSliceMetricButtons(metric),
 });
-const flowJobs = new FlowJobs(flowCatalog, { whole: airflow, bottom: underbody, side: sidepod }, updateFlowStatus, flowPreview);
-flowJobs.setExtras({
-  smokeLayer: flowSmoke,
-  getStyle: () => studioExt.flowStyle,
-  getSmokeRakeX: () => studioExt.smokeRakeX,
-  needsField: () => Boolean(studioExt.sliceEnabled || flowProbe.enabled),
-  getSliceRequest: cond => studioExt.sliceEnabled ? {
-    axis: studioExt.sliceAxis,
-    position: studioExt.slicePosition,
-    metric: studioExt.sliceMetric,
-    refSpeedMps: Math.max(1, (cond?.speed ?? state.speed ?? 180) / 3.6),
-  } : null,
-  onSliceResult: res => {
-    if (studioExt.sliceEnabled && (state.speed > 0 || state.wheelSpeedMps > 0)) flowSlice.applyResult(res);
-    else flowSlice.setVisible(false);
+
+function syncProbeUi() {
+  const isEnabled = Boolean(probeCtrl?.enabled);
+  $('probe-toggle')?.setAttribute('aria-checked', String(isEnabled));
+  $('app')?.classList.toggle('is-probe-mode', isEnabled);
+  if (!isEnabled) primaryProbeIsPeer = false;
+}
+
+const probeCtrl = createProbeController({
+  parent: carTurntable,
+  viewport,
+  camera,
+  domElement: renderer.domElement,
+  resolveTarget: clientX => resolveProbeTarget(clientX),
+  isStill: target => (target?.isPeer ? isPeerStillCondition() : isStillCondition()),
+  onChange: () => {
+    syncProbeUi();
+    updateActiveToolIndicators?.();
   },
-  onProbeResult: res => {
-    const label = curtainCompare?.active ? state.model.toUpperCase() : null;
-    flowProbe.applyResult(res, Math.max(1, (state.speed || 0) / 3.6), label);
-  },
-  onStill: () => {
-    flowSlice.setVisible(false);
-    flowProbe.clearResult();
-  },
-  onReset: () => {
-    flowSlice.clear();
-    flowProbe.clearResult();
-  },
-  onFieldUpdated: () => {
-    if (flowProbe.enabled && flowProbe.pinned && flowProbe.pinnedRequest && !probePinnedIsPeer) {
-      flowJobs.requestProbe(flowProbe.pinnedRequest);
-    }
-    if (studioExt.sliceEnabled && !flowSlice.hasData && (state.speed > 0 || state.wheelSpeedMps > 0)) {
-      triggerSliceUpdate();
-    }
-  },
+  collapsePanel: () => setPanel(null),
 });
+
+function createVehicleSession(carId, role) {
+  const isPeer = role === 'peer';
+  const session = new VehicleSession({
+    carId,
+    role,
+    parent: carTurntable,
+    flowMaterial,
+    smokeOpacity: state.environment === 'wind' ? 0.48 : 0.40,
+    onCatalogChange: changedSession => {
+      if (isPeer) {
+        peerForcesMemo.invalidate();
+      } else if (changedSession === mainSession) {
+        mainForcesMemo.invalidate();
+        updateCoverageGuidance();
+        updateForcesDisplay();
+        if (isForcesPopoverOpen()) aeroCompare.render(changedSession.catalog, state);
+      }
+    },
+    onStatus: (msg, tone) => {
+      if (!isPeer && session === mainSession) updateFlowStatus(msg, tone);
+    },
+  });
+  session.setExtras({
+    getStyle: () => studioExt.flowStyle,
+    getSmokeRakeX: () => studioExt.smokeRakeX,
+    needsField: () => Boolean(studioExt.sliceEnabled || probeCtrl.enabled),
+    getSliceRequest: cond => sliceCoord.buildRequest(isPeer, cond),
+    onSliceResult: sliceResult => {
+      if (session.disposed) return;
+      sliceCoord.onSliceResult(isPeer, sliceResult);
+    },
+    onProbeResult: (probeResult, slot = 'A') => {
+      if (session.disposed || !probeCtrl.enabled) return;
+      const still = isPeer ? isPeerStillCondition() : isStillCondition();
+      if (still) {
+        probeCtrl.clearSession(session, false);
+        return;
+      }
+      if (isPeer && !curtainCompare?.active) return;
+      if (slot === 'A') primaryProbeIsPeer = isPeer;
+      const refKmh = isPeer && baselineState ? baselineState.speed : state.speed;
+      const label = curtainCompare?.active
+        ? (baselineState
+          ? (isPeer ? `${(session.carId || '').toUpperCase()} 基准` : `${(session.carId || '').toUpperCase()} 当前`)
+          : (session.carId || '').toUpperCase())
+        : null;
+      probeCtrl.onResult(session, slot, probeResult, Math.max(1, (refKmh || 0) / 3.6), label);
+    },
+    onStill: () => {
+      session.publishedCondition = null;
+      sliceCoord.onStill(isPeer);
+      probeCtrl.clearSession(session, false);
+    },
+    onReset: () => {
+      session.publishedCondition = null;
+      sliceCoord.onReset(isPeer);
+      probeCtrl.clearSession(session, false);
+    },
+    onFieldUpdated: publishedCondition => {
+      if (session.disposed) return;
+      session.publishedCondition = publishedCondition;
+      const still = isPeer ? isPeerStillCondition() : isStillCondition();
+      if (!still) {
+        if (!isPeer && pendingSnapshotProbe) {
+          const queuedProbe = pendingSnapshotProbe;
+          pendingSnapshotProbe = null;
+          primaryProbeIsPeer = false;
+          probeCtrl.restore(session, queuedProbe, 'A');
+        } else {
+          probeCtrl.refresh(session);
+        }
+      }
+      sliceCoord.onFieldUpdated(isPeer);
+    },
+  });
+  return session;
+}
+
 worlds.set(state.environment, state.model === 'rb19' ? 2023 : 2021);
 
 function syncTurntable() {
@@ -794,7 +780,7 @@ window.addEventListener('keydown', e => {
     if (curtainCompare?.active) { curtainCompare.deactivate(); return; }
     if (showroomTour?.active) { showroomTour.stop(); return; }
     if (aeroHotspots?.activeId) { aeroHotspots.clearSelection(); return; }
-    if (flowProbe?.pinned) { flowProbe.unpin(); return; }
+    if (probeCtrl?.primary.pinned || probeCtrl?.secondary.pinned) { probeCtrl.clearSession(null, true); return; }
     if ($('scenario-banner') && !$('scenario-banner').hidden) { clearScenarioBanner(); return; }
     if (isForcesPopoverOpen()) { unpinForcesPopover(); return; }
     if (state.panel) setPanel(null);
@@ -886,6 +872,7 @@ function rotateViewByTurntable(view) {
 }
 
 function resolveView(name, forFreeLanding = false) {
+  const rig = getMainRig();
   const drsZ = rig?.config.drs ? (rig.config.drs.hinge[2] + rig.config.drs.base[2]) * .5 : -2.45;
   const drsY = rig?.config.drs ? (rig.config.drs.hinge[1] + rig.config.drs.base[1]) * .5 - .08 : .94;
   const frontZ = rig?.config.wheels?.FL?.center ? rig.config.wheels.FL.center[2] * .62 : .94;
@@ -1008,6 +995,7 @@ $('free-camera')?.addEventListener('click', e => {
 });
 
 renderer.domElement.addEventListener('dblclick', e => {
+  const currentModel = getMainModel();
   if (!currentModel) return;
   showroomTour?.stop();
   const rect = renderer.domElement.getBoundingClientRect();
@@ -1015,6 +1003,7 @@ renderer.domElement.addEventListener('dblclick', e => {
   const y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
   const ray = new THREE.Raycaster();
   ray.setFromCamera(new THREE.Vector2(x, y), camera);
+  const peerModel = peerSession?.model ?? null;
   const targetModel = (curtainCompare.active && peerModel && (((e.clientX - rect.left) < rect.width * curtainCompare.ratio) !== curtainSwapped))
     ? peerModel
     : currentModel;
@@ -1164,8 +1153,13 @@ function isForcesPopoverOpen() {
   return Boolean(forcesItem?.classList.contains('is-open'));
 }
 function ensureCompareManifestLoaded() {
+  const flowCatalog = getMainCatalog();
+  if (!flowCatalog) return;
   const peer = state.model === 'rb19' ? 'rb16b' : 'rb19';
-  flowCatalog.loadPeerManifest(peer, () => aeroCompare?.render(flowCatalog, state));
+  flowCatalog.loadPeerManifest(peer, () => {
+    const activeCatalog = getMainCatalog();
+    if (activeCatalog) aeroCompare?.render(activeCatalog, state);
+  });
   aeroCompare?.render(flowCatalog, state);
 }
 function setForcesPopoverPinned(pinned) {
@@ -1341,6 +1335,7 @@ document.querySelectorAll('.telemetry-item').forEach(item => {
       return;
     }
     if (shortcut) {
+      stopManualExperiment();
       const { key, step, cycle } = shortcut;
       if (cycle) {
         const idx = cycle.indexOf(state[key]);
@@ -1423,8 +1418,8 @@ function applyFlowMaterialForEnvironment(name) {
   flowMaterial.uniforms.brightness.value = isStudio ? 0.78 : 1.0;
   flowMaterial.needsUpdate = true;
   const smokeOpacity = name === 'wind' ? 0.48 : 0.40;
-  flowSmoke.setOpacity(smokeOpacity);
-  peerFlowSmoke?.setOpacity(smokeOpacity);
+  mainSession?.setSmokeOpacity(smokeOpacity);
+  peerSession?.setSmokeOpacity(smokeOpacity);
 }
 
 function setEnvironment(name, { preserveCamera = false, fromScenario = false } = {}) {
@@ -1435,7 +1430,7 @@ function setEnvironment(name, { preserveCamera = false, fromScenario = false } =
   if (envChanged && !fromScenario) clearScenarioBanner?.();
   $('app').dataset.environment = name;
   document.querySelectorAll('[data-environment]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.environment === name)));
-  worlds.set(name, rig?.config.year || (state.model === 'rb19' ? 2023 : 2021));
+  worlds.set(name, getMainRig()?.config.year || (state.model === 'rb19' ? 2023 : 2021));
   const meta = SCENE_META[name] || SCENE_META.wind;
   const isTrack = isTrackEnvironment(name);
   $('scene-label').textContent = meta.label;
@@ -1489,21 +1484,21 @@ const forceNodes = {
   sideVal: $('hud-side-value'),
   ldVal: $('hud-ld-ratio'),
   rawVal: $('hud-raw-forces'),
+  rawLabel: $('hud-raw-label'),
   source: $('hud-force-source'),
   note: $('hud-force-note'),
 };
 function readForces() {
-  const condition = captureCondition(state);
-  return computeCalibratedForces(flowCatalog.catalog, condition, flowCatalog.loadingCatalog);
+  return mainForcesMemo.read(getMainCatalog(), state);
 }
 
 const forceDescriptions = {
-  exact: ['CFD', '按 180 km/h F1 基准锚定并由当前 OpenFOAM 实算工况趋势驱动；上方同步披露原始积分。'],
-  interpolated: ['插值', '按 180 km/h F1 基准锚定并由相邻 OpenFOAM 动压归一插值趋势驱动；上方同步披露原始积分。'],
-  approximated: ['近似', '按 180 km/h F1 基准锚定并由已求解 CFD 与 74 档侧风库实时合成趋势驱动。'],
-  still: ['静止', '风洞风速与车轮转速均为零。'],
-  loading: ['加载中', '正在加载气动力数据。'],
-  unavailable: ['暂无数据', '当前工况暂无气动力数据。'],
+  exact: ['CFD', '按 180 km/h F1 基准锚定并由当前 OpenFOAM 实算工况趋势驱动；上方同步披露原始积分。', 'OpenFOAM 原始积分'],
+  interpolated: ['插值', '按 180 km/h F1 基准锚定并由相邻 OpenFOAM 动压归一插值趋势驱动；上方同步披露原始积分。', 'OpenFOAM 插值积分'],
+  approximated: ['近似', '按 180 km/h F1 基准锚定并由已求解 CFD 与 74 档侧风库实时合成趋势驱动。', 'OpenFOAM 合成估算'],
+  still: ['静止', '风洞风速与车轮转速均为零。', 'OpenFOAM 原始积分（静止）'],
+  loading: ['加载中', '正在加载气动力数据。', 'OpenFOAM 原始积分（加载中）'],
+  unavailable: ['暂无数据', '当前工况暂无气动力数据。', 'OpenFOAM 原始积分'],
 };
 
 function formatLoad(value) {
@@ -1521,9 +1516,10 @@ function updateForcesDisplay() {
   const downforce = formatLoad(downforceN);
   const drag = formatLoad(dragN);
   const hasLoads = downforceN !== null;
-  const [label, note] = forceDescriptions[source];
+  const [label, note, rawLabel] = forceDescriptions[source] || forceDescriptions.unavailable;
   forceNodes.source.textContent = label;
   forceNodes.note.textContent = note;
+  if (forceNodes.rawLabel) forceNodes.rawLabel.textContent = rawLabel;
   forceNodes.tDownforce.innerHTML = hasLoads ? `${downforce}<small>N</small>` : downforce;
   forceNodes.tDownforce.classList.toggle('is-lift', downforceN < 0);
   forceNodes.tDrag.innerHTML = hasLoads ? `${drag}<small>N</small>` : drag;
@@ -1574,7 +1570,7 @@ function showState() {
   const windDeg = Math.round(state.windAngle || 0);
   const windShort = `${windDeg > 0 ? '+' : ''}${windDeg}`;
   const effYawText = `偏航 ${rel.effWindAngleDeg.toFixed(1)}°`;
-  const radius = rig?.config.wheels.FL.radius ?? configs?.[state.model]?.wheels.FL.radius ?? (state.model === 'rb16b' ? .3321 : .369);
+  const radius = getMainRig()?.config.wheels.FL.radius ?? configs?.[state.model]?.wheels.FL.radius ?? (state.model === 'rb16b' ? .3321 : .369);
   state.wheelSpeedMps = state.groundSpeed / 3.6;
   state.wheelRpm = state.wheelSpeedMps / radius / (Math.PI * 2) * 60;
   const rpmRounded = Math.round(state.wheelRpm);
@@ -1645,8 +1641,10 @@ function applyConditionTarget(target) {
 }
 
 function updateCoverageGuidance() {
-  const ready = Boolean(flowCatalog.catalog && flowCatalog.catalog.car === state.model);
-  const key = `${state.model}|${state.groundSpeed}|${state.ambientWindMps}|${state.windAngle}|${state.steer}|${state.drs}|${ready}`;
+  const flowCatalog = getMainCatalog();
+  const ready = Boolean(flowCatalog?.catalog && flowCatalog.catalog.car === state.model);
+  const drsPct = Math.round((state.drsCurrent ?? state.drs) * 100);
+  const key = `${state.model}|${state.groundSpeed}|${state.ambientWindMps}|${state.windAngle}|${state.steer}|${state.drs}|${drsPct}|${ready}`;
   if (key === lastCoverageKey) return;
   lastCoverageKey = key;
 
@@ -1662,9 +1660,9 @@ function updateCoverageGuidance() {
   });
 
   if (!ready) return;
-  const targetCondition = captureCondition({ ...state, drsCurrent: state.drs });
-  const isRest = !targetCondition.speed && !targetCondition.wheelSpeedMps;
-  const selection = isRest ? { mode: 'still' } : selectCoverage(flowCatalog.catalog, targetCondition.coordinates);
+  const actualCondition = captureCondition(state);
+  const isRest = !actualCondition.speed && !actualCondition.wheelSpeedMps;
+  const selection = isRest ? { mode: 'still' } : selectCoverage(flowCatalog.catalog, actualCondition.coordinates);
   const hintEl = $('flow-coverage-hint');
   if (hintEl) {
     hintEl.textContent = isRest
@@ -1689,278 +1687,98 @@ function setFirstLoadVeil(active, config = null) {
   veil.classList.toggle('is-hidden', !active);
 }
 
-function disposeModel(model) {
-  const materials = new Set(), textures = new Set();
-  model.traverse(o => {
-    o.geometry?.dispose();
-    if (o.material) for (const m of Array.isArray(o.material) ? o.material : [o.material]) materials.add(m);
-  });
-  for (const m of materials) {
-    for (const value of Object.values(m)) if (value?.isTexture) textures.add(value);
-    m.dispose();
-  }
-  textures.forEach(t => t.dispose());
-}
-
-let mainContactShadow = null;
-let peerContactShadow = null;
-
-function disposeContactShadow(mesh) {
-  if (!mesh) return;
-  mesh.parent?.remove(mesh);
-  mesh.geometry?.dispose();
-  mesh.material?.map?.dispose();
-  mesh.material?.dispose();
-}
-
-function createIndoorContactShadow(config) {
-  const W = 4.2, L = 7.2, cw = 256, ch = 512;
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
-  const stamp = (x, z, rx, rz, alpha) => {
-    ctx.save();
-    ctx.translate(((x + W / 2) / W) * cw, ((z + L / 2) / L) * ch);
-    ctx.scale((rx / W) * cw, (rz / L) * ch);
-    const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-    grad.addColorStop(0, `rgba(6, 10, 16, ${alpha})`);
-    grad.addColorStop(0.58, `rgba(6, 10, 16, ${(alpha * 0.48).toFixed(3)})`);
-    grad.addColorStop(1, 'rgba(6, 10, 16, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(-1, -1, 2, 2);
-    ctx.restore();
-  };
-  // Soft underbody chassis ambient-occlusion shadow
-  stamp(0, -0.12, 0.86, 2.35, 0.32);
-  // Per-wheel contact patches anchored to each car's exact wheelbase & track
-  const w = config?.wheels || {};
-  const wheelEntries = [
-    [w.FL?.center || [0.80, 0.35, 1.50], 0.28, 0.44],
-    [w.FR?.center || [-0.80, 0.35, 1.50], 0.28, 0.44],
-    [w.RL?.center || [0.79, 0.35, -2.00], 0.33, 0.48],
-    [w.RR?.center || [-0.79, 0.35, -2.00], 0.33, 0.48],
-  ];
-  for (const [center, rx, rz] of wheelEntries) {
-    stamp(center[0], center[2], rx, rz, 0.85);
-  }
-  const map = new THREE.CanvasTexture(canvas);
-  map.colorSpace = THREE.SRGBColorSpace;
-  const geo = new THREE.PlaneGeometry(W, L);
-  geo.rotateX(-Math.PI / 2);
-  const mat = new THREE.MeshBasicMaterial({
-    map,
-    transparent: true,
-    depthWrite: false,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
-    polygonOffsetUnits: -1,
-  });
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.name = 'CAR_CONTACT_SHADOW';
-  mesh.position.y = -0.001;
-  mesh.renderOrder = 1;
-  return mesh;
-}
-
-const SATIN_PAINT_MATS = new Set([
-  'rb_paint', 'redbull_paint', 'redbull_detail', 'rb_number',
-  'redbull_number_33', 'driver_number', 'generics', 'RB19_Paint_Satin_Atlas',
-]);
-const BARE_CARBON_MATS = new Set([
-  'redbull_carbon1', 'redbull_carbon2', 'toro_rosso_carbon4',
-  'AERO_DRS_Woven_Carbon', 'RB19_Carbon_Atlas', 'AERO_Carbon_Satin',
-]);
-const ALLOY_TRIM_MATS = new Set([
-  'AERO_DRS_Machined_Gland', 'AERO_DRS_Anodized_Alloy', 'AERO_Actuator_Alloy',
-  'RB16B_Exhaust_HeatAlloy', 'RB19_Exhaust_HeatAlloy', 'RB19_Exhaust_HeatTint',
-]);
-
-function upgradeToPhysical(src, overrides) {
-  const next = new THREE.MeshPhysicalMaterial({
-    name: src.name,
-    color: src.color?.clone(),
-    map: src.map,
-    normalMap: src.normalMap,
-    normalScale: src.normalScale?.clone(),
-    roughnessMap: src.roughnessMap,
-    metalnessMap: src.metalnessMap,
-    aoMap: src.aoMap,
-    aoMapIntensity: src.aoMapIntensity,
-    emissive: src.emissive?.clone(),
-    emissiveMap: src.emissiveMap,
-    emissiveIntensity: src.emissiveIntensity,
-    alphaMap: src.alphaMap,
-    transparent: src.transparent,
-    opacity: src.opacity,
-    alphaTest: src.alphaTest,
-    depthWrite: src.depthWrite,
-    depthTest: src.depthTest,
-    side: src.side,
-    vertexColors: src.vertexColors,
-    roughness: src.roughness,
-    metalness: src.metalness,
-  });
-  Object.assign(next, overrides);
-  return next;
-}
-
-function tuneCarMaterial(id, m, cache) {
-  if (!m) return m;
-  if (cache.has(m)) return cache.get(m);
-  const name = m.name || '';
-  if (id === 'rb16b' && (name === 'gp21_cinture.001' || name === 'chrome.001')) {
-    m.transparent = false;
-    m.depthWrite = true;
-  }
-  let out = m;
-  if (SATIN_PAINT_MATS.has(name)) {
-    out = upgradeToPhysical(m, {
-      roughness: 0.52,
-      metalness: 0.0,
-      clearcoat: 0.18,
-      clearcoatRoughness: 0.38,
-      envMapIntensity: 1.0,
-    });
-  } else if (BARE_CARBON_MATS.has(name)) {
-    out = upgradeToPhysical(m, {
-      roughness: 0.34,
-      metalness: 0.0,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.10,
-      envMapIntensity: 1.15,
-    });
-    if (out.normalMap && out.normalScale) out.normalScale.multiplyScalar(0.6);
-  } else if (name === 'tread_medium') {
-    out = upgradeToPhysical(m, {
-      roughness: 0.90,
-      metalness: 0.0,
-      envMapIntensity: 0.35,
-      sheen: 0.18,
-      sheenRoughness: 0.82,
-    });
-    out.color?.multiplyScalar(0.58);
-  } else if (name === 'sidewall' || name === 'RB19_Rubber_Atlas') {
-    out = upgradeToPhysical(m, {
-      roughness: 0.88,
-      metalness: 0.0,
-      envMapIntensity: 0.32,
-      sheen: 0.16,
-      sheenRoughness: 0.85,
-    });
-    out.color?.multiplyScalar(0.84);
-  } else if (name === 'redbull_wheel_hub') {
-    m.metalness = 0.90;
-    m.roughness = 0.30;
-    m.envMapIntensity = 1.15;
-    m.color?.set('#5a6068');
-  } else if (name === 'RB19_Wheel_Atlas') {
-    m.metalness = 0.35;
-    m.roughness = 0.28;
-    m.envMapIntensity = 1.05;
-  } else if (name === 'chrome.001') {
-    m.metalness = 1.0;
-    m.roughness = 0.18;
-    m.envMapIntensity = 1.2;
-  } else if (name === 'redbull_mirror_left' || name === 'redbull_mirror_right') {
-    m.metalness = 1.0;
-    m.roughness = 0.08;
-    m.envMapIntensity = 1.3;
-  } else if (name === 'AERO_DRS_Polished_Piston') {
-    m.metalness = 1.0;
-    m.roughness = 0.16;
-    m.envMapIntensity = 1.2;
-  } else if (ALLOY_TRIM_MATS.has(name)) {
-    m.envMapIntensity = 1.15;
-  }
-  const maxAniso = Math.min(renderer.capabilities.getMaxAnisotropy(), 8);
-  for (const value of Object.values(out)) {
-    if (value?.isTexture) value.anisotropy = maxAniso;
-  }
-  cache.set(m, out);
-  if (out !== m) m.dispose();
-  return out;
-}
-
-async function parsePreparedCarModel(id, config, onProgress = null) {
-  const modelFile = config.web_file || config.file;
-  const modelVersion = config.web_revision || config.revision || config.web_glb_bytes || config.glb_bytes;
-  const modelUrl = `${modelFile}?v=${modelVersion}`;
-  const expectedBytes = config.web_glb_bytes || config.glb_bytes || 0;
-  const [buffer] = await Promise.all([
-    cachedArrayBuffer(modelUrl, {
-      onProgress: (loadedBytes, headerTotal) => {
-        onProgress?.(loadedBytes, expectedBytes || headerTotal);
-      },
-    }),
-    MeshoptDecoder.ready,
-  ]);
-  const loaded = await loader.parseAsync(buffer, '/');
-  if (id === 'rb16b') {
-    const unfastenedHarness = [];
-    loaded.scene.traverse(o => {
-      if (o.isMesh && o.name.startsWith('CINTURE_OFF_')) unfastenedHarness.push(o);
-    });
-    unfastenedHarness.forEach(o => o.removeFromParent());
-  }
-  const nextRig = bindRig(loaded.scene, config);
-  const materialCache = new Map();
-  loaded.scene.traverse(o => {
-    if (o.isMesh) {
-      o.castShadow = true;
-      o.receiveShadow = true;
-      if (o.geometry.attributes.position.count > 30) o.geometry.computeBoundsTree();
-      if (Array.isArray(o.material)) {
-        o.material = o.material.map(m => tuneCarMaterial(id, m, materialCache));
-      } else if (o.material) {
-        o.material = tuneCarMaterial(id, o.material, materialCache);
-      }
-    }
-  });
-  return { scene: loaded.scene, rig: nextRig, modelUrl };
+function syncModelButtons(activeId) {
+  document.querySelectorAll('[data-model]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.model === activeId)));
 }
 
 async function loadModel(id, { preserveCamera = false } = {}) {
   if (!configs?.[id]) throw new Error('找不到车型资料');
   showroomTour?.stop();
-  if (curtainCompare?.active) curtainCompare.deactivate();
+  experimentCtrl?.stopExperiment();
   const serial = ++loadSerial;
+  mainLoadAbort?.abort();
+  mainLoadAbort = null;
+  if (mainSession?.model && mainSession.carId === id && $('error').hidden) {
+    lastFailedModelId = null;
+    setFirstLoadVeil(false);
+    $('loading').classList.add('hidden');
+    syncModelButtons(id);
+    return;
+  }
+  const abortCtrl = new AbortController();
+  mainLoadAbort = abortCtrl;
   const config = configs[id];
   let loadSettled = false;
+  let parsedScene = null;
   $('error').hidden = true;
   $('loading').classList.remove('hidden');
   $('loading-text').textContent = `正在加载 ${config.name}…`;
   setFirstLoadVeil(false);
-  document.querySelectorAll('[data-model]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.model === id)));
-  state.model = id;
-  saveState();
+
+  const stagedSession = createVehicleSession(id, 'main');
   try {
-    const modelFile = config.web_file || config.file;
-    const modelVersion = config.web_revision || config.revision || config.web_glb_bytes || config.glb_bytes;
-    const modelUrl = `${modelFile}?v=${modelVersion}`;
+    const modelUrl = getModelUrl(config);
     if (!loadedCarsInSession.has(id)) {
       hasCachedAsset(modelUrl).then(cached => {
         if (serial === loadSerial && !loadSettled && !cached) setFirstLoadVeil(true, config);
       }).catch(() => {});
     }
-    flowJobs.reset();
-    flowCatalog.load(id);
-    const { scene: nextScene, rig: nextRig } = await parsePreparedCarModel(id, config, (loadedBytes, denom) => {
-      if (serial !== loadSerial) return;
-      if (denom) $('loading-text').textContent = `${config.name} / ${Math.min(100, Math.round(loadedBytes / denom * 100))}%`;
+    const [parsed] = await Promise.all([
+      parsePreparedCarModel({
+        loader,
+        id,
+        config,
+        maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+        signal: abortCtrl.signal,
+        onProgress: (loadedBytes, denom) => {
+          if (serial !== loadSerial) return;
+          if (denom) $('loading-text').textContent = `${config.name} / ${Math.min(100, Math.round(loadedBytes / denom * 100))}%`;
+        },
+      }).then(parsedResult => {
+        if (abortCtrl.signal.aborted || serial !== loadSerial) {
+          disposeModel(parsedResult.scene);
+          return parsedResult;
+        }
+        parsedScene = parsedResult.scene;
+        return parsedResult;
+      }),
+      stagedSession.loadCatalogReady(abortCtrl.signal),
+    ]);
+    if (serial !== loadSerial || abortCtrl.signal.aborted) {
+      if (parsedScene) {
+        disposeModel(parsedScene);
+        parsedScene = null;
+      }
+      stagedSession.dispose();
+      return;
+    }
+
+    if (curtainCompare?.active) curtainCompare.deactivate();
+    primaryProbeIsPeer = false;
+
+    const prevSession = mainSession;
+    if (prevSession) probeCtrl.clearSession(prevSession, true);
+    sliceCoord.onReset(false);
+    stagedSession.mount({
+      model: parsed.scene,
+      rig: parsed.rig,
+      contactShadow: createIndoorContactShadow(config),
+      visible: true,
     });
-    if (serial !== loadSerial) { disposeModel(nextScene); return; }
-    if (currentModel) { carTurntable.remove(currentModel); disposeModel(currentModel); }
-    disposeContactShadow(mainContactShadow);
-    currentModel = nextScene;
-    rig = nextRig;
-    carTurntable.add(currentModel);
-    mainContactShadow = createIndoorContactShadow(config);
-    carTurntable.add(mainContactShadow);
+    parsedScene = null;
+    mainSession = stagedSession;
+    prevSession?.dispose();
+
+    lastFailedModelId = null;
+    state.model = id;
+    syncModelButtons(id);
+    mainForcesMemo.invalidate();
+    lastForcesKey = '';
+    lastCoverageKey = '';
     setEnvironment(state.environment, { preserveCamera, fromScenario: true });
     showState();
     state.spin = 0;
-    applyRig(rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
+    applyRig(parsed.rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
     renderer.shadowMap.needsUpdate = true;
     if ($('model-name')) $('model-name').innerHTML = `${config.name}<span>.</span>`;
     $('era').textContent = `${config.year} / ${id === 'rb19' ? 'GROUND EFFECT' : 'HYBRID ERA'}`;
@@ -1970,12 +1788,21 @@ async function loadModel(id, { preserveCamera = false } = {}) {
     loadedCarsInSession.add(id);
     setFirstLoadVeil(false);
     $('loading').classList.add('hidden');
+    updateActiveToolIndicators();
     window.dispatchEvent(new CustomEvent('aero:modelready', { detail: id }));
   } catch (error) {
+    abortCtrl.abort();
+    if (parsedScene) {
+      disposeModel(parsedScene);
+      parsedScene = null;
+    }
+    stagedSession.dispose();
     if (serial !== loadSerial) return;
     loadSettled = true;
+    lastFailedModelId = id;
     setFirstLoadVeil(false);
     $('loading').classList.add('hidden');
+    syncModelButtons(mainSession?.carId ?? state.model);
     $('error').hidden = false;
     $('error-message').textContent = `模型暂时未能打开：${error.message}`;
     console.error(error);
@@ -1983,7 +1810,10 @@ async function loadModel(id, { preserveCamera = false } = {}) {
   }
 }
 
-document.querySelectorAll('[data-model]').forEach(b => b.addEventListener('click', () => loadModel(b.dataset.model).catch(() => {})));
+document.querySelectorAll('[data-model]').forEach(button => button.addEventListener('click', () => {
+  stopManualExperiment();
+  loadModel(button.dataset.model).catch(() => {});
+}));
 document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => {
   showroomTour?.stop();
   setView(b.dataset.view, false, false);
@@ -2011,36 +1841,47 @@ $('interface-toggle').addEventListener('click', e => {
   e.currentTarget.setAttribute('aria-pressed', String(hidden));
 });
 
-$('flow-density').addEventListener('input', e => { state.flowDensity = Number(e.target.value); showState(); });
-$('steer').addEventListener('input', e => { state.steer = Number(e.target.value); showState(); });
-$('wind-angle')?.addEventListener('input', e => { state.windAngle = Number(e.target.value); showState(); });
-$('center-wind')?.addEventListener('click', () => { state.windAngle = 0; showState(); });
+function stopManualExperiment() {
+  experimentCtrl?.stopExperiment();
+  releasePersistenceGuard();
+}
+
+$('flow-density').addEventListener('input', event => { releasePersistenceGuard(); state.flowDensity = Number(event.target.value); showState(); });
+$('steer').addEventListener('input', event => { stopManualExperiment(); state.steer = Number(event.target.value); showState(); });
+$('wind-angle')?.addEventListener('input', event => { stopManualExperiment(); state.windAngle = Number(event.target.value); showState(); });
+$('center-wind')?.addEventListener('click', () => { stopManualExperiment(); state.windAngle = 0; showState(); });
 function toggleDrs() {
+  stopManualExperiment();
   state.drs = state.drs === 1 ? 0 : 1;
   showState();
 }
 $('drs-toggle').addEventListener('click', toggleDrs);
-$('center-steering').addEventListener('click', () => { state.steer = 0; showState(); });
-$('hud-wind-angle')?.addEventListener('input', e => { state.windAngle = Number(e.target.value); showState(); });
-$('hud-center-wind')?.addEventListener('click', () => { state.windAngle = 0; showState(); });
-$('hud-ground-speed')?.addEventListener('input', e => { state.groundSpeed = Number(e.target.value); showState(); });
+$('center-steering').addEventListener('click', () => { stopManualExperiment(); state.steer = 0; showState(); });
+$('hud-wind-angle')?.addEventListener('input', event => { stopManualExperiment(); state.windAngle = Number(event.target.value); showState(); });
+$('hud-center-wind')?.addEventListener('click', () => { stopManualExperiment(); state.windAngle = 0; showState(); });
+$('hud-ground-speed')?.addEventListener('input', event => { stopManualExperiment(); state.groundSpeed = Number(event.target.value); showState(); });
 $('hud-drs-toggle').addEventListener('click', () => {
   closeAllTelemetryPopovers();
   toggleDrs();
 });
-$('hud-steer')?.addEventListener('input', e => { state.steer = Number(e.target.value); showState(); });
-$('hud-center-steering')?.addEventListener('click', () => { state.steer = 0; showState(); });
+$('hud-steer')?.addEventListener('input', event => { stopManualExperiment(); state.steer = Number(event.target.value); showState(); });
+$('hud-center-steering')?.addEventListener('click', () => { stopManualExperiment(); state.steer = 0; showState(); });
 $('reset').addEventListener('click', () => {
+  stopManualExperiment();
   clearScenarioBanner?.();
-  applyOperatingDefaults();
+  applyOperatingDefaults(state);
   aeroAudio.syncDrs(state.drs);
   showState();
 });
-document.querySelectorAll('[data-environment]').forEach(b => b.addEventListener('click', () => setEnvironment(b.dataset.environment)));
-$('ground-speed').addEventListener('input', e => { state.groundSpeed = Number(e.target.value); showState(); });
+document.querySelectorAll('[data-environment]').forEach(button => button.addEventListener('click', () => {
+  releasePersistenceGuard();
+  setEnvironment(button.dataset.environment);
+}));
+$('ground-speed').addEventListener('input', event => { stopManualExperiment(); state.groundSpeed = Number(event.target.value); showState(); });
 $('flow-toggle').addEventListener('click', () => {
+  releasePersistenceGuard();
   state.flow = !state.flow;
-  if (!state.flow) updateFlowStatus('流线已隐藏');
+  if (!state.flow) updateFlowStatus('流线已隐藏', 'idle');
   showState();
 });
 
@@ -2067,8 +1908,8 @@ function clearScenarioBanner() {
 // Active rail dots & collapsed quick-close tool pills
 function updateActiveToolIndicators() {
   const flowActive = studioExt.flowStyle === 'smoke';
-  const analysisActive = Boolean(studioExt.sliceEnabled || flowProbe.enabled || aeroHotspots?.enabled || curtainCompare?.active);
-  const exploreActive = Boolean(showroomTour?.active);
+  const analysisActive = Boolean(studioExt.sliceEnabled || probeCtrl?.enabled || aeroHotspots?.enabled || curtainCompare?.active || baselineState);
+  const exploreActive = Boolean(showroomTour?.active || experimentCtrl?.experimentActive);
   document.querySelector('.rail-button[data-panel="flow"]')?.classList.toggle('has-active', flowActive);
   document.querySelector('.rail-button[data-panel="analysis"]')?.classList.toggle('has-active', analysisActive);
   document.querySelector('.rail-button[data-panel="explore"]')?.classList.toggle('has-active', exploreActive);
@@ -2083,7 +1924,7 @@ function updateActiveToolIndicators() {
   const items = [];
   if (studioExt.flowStyle === 'smoke') items.push({ id: 'smoke', label: '风洞烟雾流', panel: 'flow', off: () => setFlowStyle('lines') });
   if (studioExt.sliceEnabled) items.push({ id: 'slice', label: `PIV ${studioExt.sliceAxis.toUpperCase()} 切面`, panel: 'analysis', off: () => setSliceEnabled(false) });
-  if (flowProbe.enabled) items.push({ id: 'probe', label: flowProbe.pinned ? '皮托管探针 (已钉住)' : '皮托管探针', panel: 'analysis', off: () => setProbeEnabled(false) });
+  if (probeCtrl?.enabled) items.push({ id: 'probe', label: probeCtrl.primary.pinned || probeCtrl.secondary.pinned ? '皮托管探针 (已钉住)' : '皮托管探针', panel: 'analysis', off: () => setProbeEnabled(false) });
   if (aeroHotspots?.enabled) items.push({ id: 'hotspots', label: '气动热点', panel: 'analysis', off: () => setHotspotsEnabled(false) });
   if (!items.length) {
     pillsEl.hidden = true;
@@ -2116,15 +1957,21 @@ function updateActiveToolIndicators() {
 // 1. Flow style (Fine CFD lines vs Wind Tunnel Smoke Rake)
 function setFlowStyle(nextStyle) {
   const next = nextStyle === 'smoke' ? 'smoke' : 'lines';
+  const prev = studioExt.flowStyle;
+  const mainHasSmoke = (mainSession?.smoke?.count ?? 0) > 0;
+  const peerHasSmoke = !peerSession || (peerSession.smoke?.count ?? 0) > 0;
+  if (next === prev && (next !== 'smoke' || (mainHasSmoke && peerHasSmoke))) {
+    return;
+  }
   studioExt.flowStyle = next;
   document.querySelectorAll('[data-flow-style]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.flowStyle === next)));
   if ($('smoke-rake-group')) $('smoke-rake-group').hidden = next !== 'smoke';
-  if (next === 'smoke') {
-    flowSmoke.clear();
-    peerFlowSmoke?.clear();
+  if (next === 'smoke' && prev !== 'smoke') {
+    mainSession?.clearSmoke();
+    peerSession?.clearSmoke();
   }
-  flowJobs.setVisible(state.flow && state.flowDensity > 0);
-  peerFlowJobs?.setVisible(state.flow && state.flowDensity > 0);
+  mainSession?.setFlowVisible(state.flow && state.flowDensity > 0);
+  peerSession?.setFlowVisible(state.flow && state.flowDensity > 0);
   updateActiveToolIndicators();
 }
 document.querySelectorAll('[data-flow-style]').forEach(btn => {
@@ -2155,227 +2002,120 @@ function syncSliceSlider() {
   if ($('slice-pos-value')) $('slice-pos-value').textContent = `${studioExt.slicePosition.toFixed(2)} m`;
 }
 function triggerSliceUpdate() {
-  if (!studioExt.sliceEnabled || (state.speed <= 0 && state.wheelSpeedMps <= 0)) {
-    flowSlice.setVisible(false);
-    peerFlowSlice?.setVisible(false);
-    return;
-  }
-  const req = {
-    axis: studioExt.sliceAxis,
-    position: studioExt.slicePosition,
-    metric: studioExt.sliceMetric,
-    refSpeedMps: Math.max(1, (state.speed || 180) / 3.6),
-  };
-  flowJobs.requestSlice(req);
-  peerFlowJobs?.requestSlice(req);
+  sliceCoord.requestAll();
 }
 function setSliceEnabled(enabled) {
   studioExt.sliceEnabled = Boolean(enabled);
   $('slice-toggle')?.setAttribute('aria-checked', String(studioExt.sliceEnabled));
   if ($('slice-controls')) $('slice-controls').hidden = !studioExt.sliceEnabled;
-  if (studioExt.sliceEnabled) triggerSliceUpdate();
-  else {
-    flowSlice.setVisible(false);
-    peerFlowSlice?.setVisible(false);
-  }
+  sliceCoord.requestAll();
   updateActiveToolIndicators();
 }
 $('slice-toggle')?.addEventListener('click', () => setSliceEnabled(!studioExt.sliceEnabled));
-document.querySelectorAll('[data-slice-axis]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const axis = btn.dataset.sliceAxis;
+document.querySelectorAll('[data-slice-axis]').forEach(button => {
+  button.addEventListener('click', () => {
+    const axis = button.dataset.sliceAxis;
     studioExt.sliceAxis = axis;
     studioExt.slicePosition = SLICE_RANGES[axis].def;
-    document.querySelectorAll('[data-slice-axis]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.sliceAxis === axis)));
+    document.querySelectorAll('[data-slice-axis]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.sliceAxis === axis)));
     syncSliceSlider();
     triggerSliceUpdate();
     updateActiveToolIndicators();
   });
 });
-$('slice-pos')?.addEventListener('input', e => {
-  studioExt.slicePosition = Number(e.target.value);
+$('slice-pos')?.addEventListener('input', event => {
+  studioExt.slicePosition = Number(event.target.value);
   if ($('slice-pos-value')) $('slice-pos-value').textContent = `${studioExt.slicePosition.toFixed(2)} m`;
   triggerSliceUpdate();
 });
-document.querySelectorAll('[data-slice-metric]').forEach(btn => {
-  btn.addEventListener('click', () => {
-    const metric = btn.dataset.sliceMetric;
-    studioExt.sliceMetric = metric;
-    document.querySelectorAll('[data-slice-metric]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.sliceMetric === metric)));
-    triggerSliceUpdate();
-  });
+$('slice-controls')?.addEventListener('click', event => {
+  const button = event.target.closest?.('[data-slice-metric]');
+  if (!button) return;
+  sliceCoord.setMetric(button.dataset.sliceMetric);
 });
 
-// 3. Virtual Pitot Wind Probe (robust close-up near-wall sampling + screen-space sizing + direct re-pin)
-let probeRafPending = false;
-let probeDownPos = null;
-let probePinnedIsPeer = false;
 function resolveProbeTarget(clientX) {
-  if (curtainCompare.active && peerModel && peerRig && peerFlowJobs) {
+  if (curtainCompare.active && peerSession?.model && peerSession.rig && peerSession.jobs) {
     const rect = renderer.domElement.getBoundingClientRect();
     const onLeft = (clientX - rect.left) < rect.width * curtainCompare.ratio;
     const targetIsPeer = onLeft !== curtainSwapped;
     if (targetIsPeer) {
-      return { isPeer: true, rig: peerRig, slice: peerFlowSlice, jobs: peerFlowJobs };
+      return {
+        isPeer: true,
+        session: peerSession,
+        rig: peerSession.rig,
+        slice: peerSession.slice,
+        isStill: isPeerStillCondition(),
+      };
     }
   }
-  return { isPeer: false, rig, slice: flowSlice, jobs: flowJobs };
+  return {
+    isPeer: false,
+    session: mainSession,
+    rig: getMainRig(),
+    slice: mainSession?.slice ?? null,
+    isStill: isStillCondition(),
+  };
 }
 function setProbeEnabled(enabled, { autoCollapse = false } = {}) {
-  const next = Boolean(enabled);
-  flowProbe.setEnabled(next);
-  if (!next) probePinnedIsPeer = false;
-  $('probe-toggle')?.setAttribute('aria-checked', String(next));
-  $('app')?.classList.toggle('is-probe-mode', next);
-  if (next && autoCollapse) setPanel(null);
-  updateActiveToolIndicators();
+  probeCtrl.setEnabled(Boolean(enabled), { autoCollapse });
 }
-$('probe-toggle')?.addEventListener('click', () => setProbeEnabled(!flowProbe.enabled, { autoCollapse: true }));
-viewport.addEventListener('pointerdown', e => {
-  showroomTour.stop();
-  if (flowProbe.enabled) probeDownPos = [e.clientX, e.clientY];
-});
+$('probe-toggle')?.addEventListener('click', () => setProbeEnabled(!probeCtrl.enabled, { autoCollapse: true }));
+viewport.addEventListener('pointerdown', () => showroomTour.stop());
 viewport.addEventListener('wheel', () => showroomTour.stop(), { passive: true });
-viewport.addEventListener('pointermove', e => {
-  if (!flowProbe.enabled || flowProbe.pinned || e.buttons !== 0 || probeRafPending) return;
-  if (state.speed <= 0 && state.wheelSpeedMps <= 0) { flowProbe.clearResult(); return; }
-  probeRafPending = true;
-  requestAnimationFrame(() => {
-    probeRafPending = false;
-    const target = resolveProbeTarget(e.clientX);
-    const req = flowProbe.pickPoint({ clientX: e.clientX, clientY: e.clientY, domElement: renderer.domElement, camera, rig: target.rig, slice: target.slice });
-    if (req) target.jobs.requestProbe(req);
-    else if (!flowProbe.pinned) flowProbe.clearResult();
-  });
-});
-viewport.addEventListener('pointerup', e => {
-  if (!flowProbe.enabled || !probeDownPos) return;
-  const moved = Math.hypot(e.clientX - probeDownPos[0], e.clientY - probeDownPos[1]);
-  probeDownPos = null;
-  if (moved > 5 || e.button !== 0) return;
-  // Click near currently pinned marker -> unpin; click elsewhere -> directly pin/re-pin new point!
-  if (flowProbe.pinned && flowProbe.isNearPinnedScreen(e.clientX, e.clientY, camera, viewport, 28)) {
-    flowProbe.unpin();
-    probePinnedIsPeer = false;
-    updateActiveToolIndicators();
-    return;
-  }
-  const target = resolveProbeTarget(e.clientX);
-  const req = flowProbe.pickPoint({ clientX: e.clientX, clientY: e.clientY, domElement: renderer.domElement, camera, rig: target.rig, slice: target.slice });
-  if (req) {
-    flowProbe.pinned = true;
-    flowProbe.pinnedRequest = req;
-    probePinnedIsPeer = target.isPeer;
-    target.jobs.requestProbe(req);
-    updateActiveToolIndicators();
-  } else if (flowProbe.pinned) {
-    flowProbe.unpin();
-    probePinnedIsPeer = false;
-    updateActiveToolIndicators();
-  }
-});
 
-// 4. Dual-Car Comparison (Top-Right Popover) & Real-Time WebGL Scissor-Split Curtain
 const aeroCompare = new AeroCompare({
   tableEl: $('compare-table'),
   chartEl: $('compare-chart'),
+  onSelect: (axis, value) => {
+    if (!Number.isFinite(value)) return;
+    stopManualExperiment();
+    showroomTour.stop();
+    clearScenarioBanner();
+    if (axis === 'speed') {
+      state.groundSpeed = THREE.MathUtils.clamp(Math.round(value / 5) * 5, 0, 350);
+      showState();
+    } else if (axis === 'yaw') {
+      state.windAngle = THREE.MathUtils.clamp(Math.round(value / 5) * 5, -90, 90);
+      showState();
+    }
+  },
 });
 
-let peerModel = null, peerRig = null, peerCarId = null, peerLoadSerial = 0;
-let peerFlowCatalog = null, peerFlowJobs = null, peerFlowLayers = null;
-let peerFlowPreview = null, peerFlowSmoke = null, peerFlowSlice = null;
+let peerLoadSerial = 0;
 let curtainSwapped = false;
+
+function syncBaselineButtons() {
+  const hasBaseline = Boolean(baselineState);
+  $('baseline-pin')?.setAttribute('aria-pressed', String(hasBaseline));
+  if ($('baseline-clear')) $('baseline-clear').hidden = !hasBaseline;
+}
+
+function updateCurtainCarLabels() {
+  applyCurtainLabels({
+    leftLabelEl: $('compare-curtain-left'),
+    rightLabelEl: $('compare-curtain-right'),
+    leftCar: curtainCompare.leftCar,
+    rightCar: curtainCompare.rightCar,
+    mainCar: state.model,
+    baseline: baselineState,
+    swapped: curtainSwapped,
+  });
+}
 
 function disposePeerSession() {
   peerLoadSerial++;
+  peerLoadAbort?.abort();
+  peerLoadAbort = null;
   curtainSwapped = false;
-  if (peerFlowJobs) {
-    peerFlowJobs.reset();
-    peerFlowJobs = null;
-  }
-  peerFlowCatalog = null;
-  if (peerFlowLayers) {
-    for (const layer of Object.values(peerFlowLayers)) {
-      carTurntable.remove(layer.group);
-      layer.geometry?.dispose();
-    }
-    peerFlowLayers = null;
-  }
-  if (peerFlowPreview) {
-    carTurntable.remove(peerFlowPreview.lines);
-    peerFlowPreview.lines.geometry?.dispose();
-    peerFlowPreview = null;
-  }
-  if (peerFlowSmoke) {
-    carTurntable.remove(peerFlowSmoke.group);
-    peerFlowSmoke.dispose();
-    peerFlowSmoke = null;
-  }
-  if (peerFlowSlice) {
-    carTurntable.remove(peerFlowSlice.group);
-    peerFlowSlice.dispose();
-    peerFlowSlice = null;
-  }
-  if (peerModel) {
-    carTurntable.remove(peerModel);
-    disposeModel(peerModel);
-    peerModel = null;
-    peerRig = null;
-  }
-  disposeContactShadow(peerContactShadow);
-  peerContactShadow = null;
-  peerCarId = null;
-}
-
-function createPeerFlowStack(carId) {
-  peerFlowLayers = {
-    whole: new FlowLayer(carTurntable, flowMaterial, 'PEER_CFD_FLOW'),
-    bottom: new FlowLayer(carTurntable, flowMaterial, 'PEER_UNDERBODY_FLOW'),
-    side: new FlowLayer(carTurntable, flowMaterial, 'PEER_SIDEPOD_FLOW'),
-  };
-  peerFlowPreview = new FlowPreview(carTurntable, flowMaterial);
-  peerFlowSmoke = new FlowSmoke(carTurntable);
-  peerFlowSmoke.setOpacity(state.environment === 'wind' ? 0.48 : 0.40);
-  peerFlowSlice = new FlowSlice(carTurntable);
-  peerFlowCatalog = new FlowCatalog();
-  peerFlowJobs = new FlowJobs(peerFlowCatalog, peerFlowLayers, () => {}, peerFlowPreview);
-  peerFlowJobs.setExtras({
-    smokeLayer: peerFlowSmoke,
-    getStyle: () => studioExt.flowStyle,
-    getSmokeRakeX: () => studioExt.smokeRakeX,
-    needsField: () => Boolean(studioExt.sliceEnabled || flowProbe.enabled),
-    getSliceRequest: cond => studioExt.sliceEnabled ? {
-      axis: studioExt.sliceAxis,
-      position: studioExt.slicePosition,
-      metric: studioExt.sliceMetric,
-      refSpeedMps: Math.max(1, (cond?.speed ?? state.speed ?? 180) / 3.6),
-    } : null,
-    onSliceResult: res => {
-      if (studioExt.sliceEnabled && (state.speed > 0 || state.wheelSpeedMps > 0)) peerFlowSlice?.applyResult(res);
-      else peerFlowSlice?.setVisible(false);
-    },
-    onProbeResult: res => {
-      if (curtainCompare.active) {
-        flowProbe.applyResult(res, Math.max(1, (state.speed || 0) / 3.6), (peerCarId || '').toUpperCase());
-      }
-    },
-    onStill: () => peerFlowSlice?.setVisible(false),
-    onReset: () => peerFlowSlice?.clear(),
-    onFieldUpdated: () => {
-      if (flowProbe.enabled && flowProbe.pinned && flowProbe.pinnedRequest && probePinnedIsPeer) {
-        peerFlowJobs?.requestProbe(flowProbe.pinnedRequest);
-      }
-      if (studioExt.sliceEnabled && peerFlowSlice && !peerFlowSlice.hasData && (state.speed > 0 || state.wheelSpeedMps > 0)) {
-        peerFlowJobs?.requestSlice({
-          axis: studioExt.sliceAxis,
-          position: studioExt.slicePosition,
-          metric: studioExt.sliceMetric,
-          refSpeedMps: Math.max(1, (state.speed || 180) / 3.6),
-        });
-      }
-    },
-  });
-  peerFlowCatalog.load(carId);
+  baselineState = null;
+  baselineSpin = 0;
+  syncBaselineButtons();
+  if (peerSession) probeCtrl.clearSession(peerSession, true);
+  primaryProbeIsPeer = false;
+  peerForcesMemo.invalidate();
+  peerSession?.dispose();
+  peerSession = null;
 }
 
 const curtainCompare = new CurtainCompare({
@@ -2386,27 +2126,30 @@ const curtainCompare = new CurtainCompare({
   statusEl: $('compare-curtain-status'),
   onSwap: () => {
     curtainSwapped = !curtainSwapped;
-    const leftId = curtainSwapped ? state.model : (peerCarId || (state.model === 'rb19' ? 'rb16b' : 'rb19'));
-    const rightId = curtainSwapped ? (peerCarId || (state.model === 'rb19' ? 'rb16b' : 'rb19')) : state.model;
+    const peerId = peerSession?.carId || (baselineState ? baselineState.model : (state.model === 'rb19' ? 'rb16b' : 'rb19'));
+    const leftId = curtainSwapped ? state.model : peerId;
+    const rightId = curtainSwapped ? peerId : state.model;
     curtainCompare.setCars(leftId, rightId, state.model);
+    updateCurtainCarLabels();
   },
   onExit: () => {
     $('app')?.classList.remove('is-curtain-mode', 'curtain-tools-open');
     $('compare-curtain-tools')?.setAttribute('aria-pressed', 'false');
-    if (probePinnedIsPeer) {
-      flowProbe.unpin();
-      flowProbe.clearResult();
-      probePinnedIsPeer = false;
-    }
     disposePeerSession();
+    sliceCoord.onCurtainExit();
+    const currentModel = getMainModel();
     if (currentModel) currentModel.visible = true;
     updateActiveToolIndicators();
   },
 });
 
-async function startCurtainSession() {
-  if (curtainCompare.active) { curtainCompare.deactivate(); return; }
-  if (!configs || !currentModel) return;
+async function startCurtainSession({ baseline = null } = {}) {
+  if (!baseline && curtainCompare.active && !baselineState) {
+    curtainCompare.deactivate();
+    return;
+  }
+  if (!configs || !getMainModel()) return;
+  if (curtainCompare.active) curtainCompare.deactivate();
   showroomTour.stop();
   clearScenarioBanner();
   aeroHotspots?.clearSelection();
@@ -2415,45 +2158,97 @@ async function startCurtainSession() {
   setPanel(null);
 
   const mainId = state.model;
-  const peerId = mainId === 'rb19' ? 'rb16b' : 'rb19';
+  const peerId = baseline ? baseline.model : (mainId === 'rb19' ? 'rb16b' : 'rb19');
   const peerCfg = configs[peerId];
   if (!peerCfg) return;
 
   disposePeerSession();
+  baselineState = baseline;
+  baselineSpin = state.spin;
+  syncBaselineButtons();
   curtainSwapped = false;
   $('app')?.classList.add('is-curtain-mode');
-  // Right = current main car (zero reload!), Left = peer car
   curtainCompare.activate({ leftCar: peerId, rightCar: mainId });
-  curtainCompare.setLoading(`正在加载对比车型 ${peerCfg.name}…`);
+  updateCurtainCarLabels();
+  sliceCoord.syncUi();
+  curtainCompare.setLoading(baseline ? `正在固定 ${peerCfg.name} 同车基准…` : `正在加载对比车型 ${peerCfg.name}…`);
   updateActiveToolIndicators();
 
   const serial = ++peerLoadSerial;
+  const abortCtrl = new AbortController();
+  peerLoadAbort = abortCtrl;
+  const nextPeer = createVehicleSession(peerId, 'peer');
+  let parsedPeerScene = null;
   try {
-    const { scene: pScene, rig: pRig } = await parsePreparedCarModel(peerId, peerCfg, (loadedBytes, denom) => {
-      if (serial !== peerLoadSerial || !curtainCompare.active) return;
-      if (denom) curtainCompare.setLoading(`正在加载对比车型 ${peerCfg.name} · ${Math.min(100, Math.round(loadedBytes / denom * 100))}%`);
-    });
-    if (serial !== peerLoadSerial || !curtainCompare.active) {
-      disposeModel(pScene);
+    const [parsedPeer] = await Promise.all([
+      parsePreparedCarModel({
+        loader,
+        id: peerId,
+        config: peerCfg,
+        maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+        signal: abortCtrl.signal,
+        onProgress: (loadedBytes, denom) => {
+          if (serial !== peerLoadSerial || !curtainCompare.active) return;
+          if (denom) {
+            const prefix = baseline ? `正在固定 ${peerCfg.name} 同车基准` : `正在加载对比车型 ${peerCfg.name}`;
+            curtainCompare.setLoading(`${prefix} · ${Math.min(100, Math.round(loadedBytes / denom * 100))}%`);
+          }
+        },
+      }).then(parsedResult => {
+        if (abortCtrl.signal.aborted || serial !== peerLoadSerial || !curtainCompare.active) {
+          disposeModel(parsedResult.scene);
+          return parsedResult;
+        }
+        parsedPeerScene = parsedResult.scene;
+        return parsedResult;
+      }),
+      nextPeer.loadCatalogReady(abortCtrl.signal),
+    ]);
+    if (serial !== peerLoadSerial || !curtainCompare.active || abortCtrl.signal.aborted) {
+      if (parsedPeerScene) {
+        disposeModel(parsedPeerScene);
+        parsedPeerScene = null;
+      }
+      nextPeer.dispose();
       return;
     }
-    pScene.visible = false;
-    peerModel = pScene;
-    peerRig = pRig;
-    peerCarId = peerId;
-    carTurntable.add(peerModel);
-    peerContactShadow = createIndoorContactShadow(peerCfg);
-    peerContactShadow.visible = false;
-    carTurntable.add(peerContactShadow);
-    applyRig(peerRig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
-    createPeerFlowStack(peerId);
+    nextPeer.mount({
+      model: parsedPeer.scene,
+      rig: parsedPeer.rig,
+      contactShadow: createIndoorContactShadow(peerCfg),
+      visible: false,
+    });
+    parsedPeerScene = null;
+    peerSession = nextPeer;
+    const poseSource = baselineState || state;
+    const spinVal = baselineState ? baselineSpin : state.spin;
+    applyRig(parsedPeer.rig, { drs: poseSource.drsCurrent, steer: poseSource.steer, spin: spinVal });
     curtainCompare.setLoading('');
+    sliceCoord.syncUi();
     renderer.shadowMap.needsUpdate = true;
-  } catch (err) {
-    if (serial !== peerLoadSerial) return;
-    curtainCompare.setLoading(`对比车型加载失败：${err?.message || '请重试'}`);
+  } catch (error) {
+    abortCtrl.abort();
+    if (parsedPeerScene) {
+      disposeModel(parsedPeerScene);
+      parsedPeerScene = null;
+    }
+    nextPeer.dispose();
+    if (serial !== peerLoadSerial || !curtainCompare.active) return;
+    curtainCompare.setLoading(`对比车型加载失败：${error?.message || '请重试'}`);
   }
 }
+
+$('baseline-pin')?.addEventListener('click', () => {
+  startCurtainSession({ baseline: createBaselineSnapshot(state) }).catch(() => {});
+});
+$('baseline-clear')?.addEventListener('click', () => {
+  if (curtainCompare.active) curtainCompare.deactivate();
+  else {
+    baselineState = null;
+    baselineSpin = 0;
+    syncBaselineButtons();
+  }
+});
 
 document.querySelectorAll('[data-compare-axis]').forEach(btn => {
   btn.addEventListener('click', e => {
@@ -2461,7 +2256,8 @@ document.querySelectorAll('[data-compare-axis]').forEach(btn => {
     const axis = btn.dataset.compareAxis;
     aeroCompare.setAxis(axis);
     document.querySelectorAll('[data-compare-axis]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.compareAxis === axis)));
-    aeroCompare.render(flowCatalog, state);
+    const flowCatalog = getMainCatalog();
+    if (flowCatalog) aeroCompare.render(flowCatalog, state);
   });
 });
 let compareSwapFlashTimer = null;
@@ -2525,6 +2321,7 @@ if (scenarioListEl) {
     btn.setAttribute('aria-pressed', 'false');
     btn.innerHTML = `<b>${sc.title}</b><span>${sc.tag}</span>`;
     btn.addEventListener('click', () => {
+      stopManualExperiment();
       showroomTour.stop();
       if (curtainCompare.active) curtainCompare.deactivate();
       activeScenarioId = sc.id;
@@ -2566,6 +2363,7 @@ const showroomTour = new ShowroomTour({
 });
 function setTourActive(active) {
   if (active) {
+    experimentCtrl?.stopExperiment();
     if (curtainCompare.active) curtainCompare.deactivate();
     clearScenarioBanner();
     aeroHotspots?.clearSelection();
@@ -2583,7 +2381,222 @@ function setTourActive(active) {
 $('tour-toggle')?.addEventListener('click', () => setTourActive(!showroomTour.active));
 $('tour-stop-btn')?.addEventListener('click', () => setTourActive(false));
 
-// 7. 2K Photo Mode (supports single-car AND live dual-car scissor curtain!)
+function renderTransparentFrame(width, height) {
+  const currentModel = getMainModel();
+  const peerModel = peerSession?.model ?? null;
+  const prevFloorVis = floor.visible;
+  const prevTrackVis = Object.fromEntries(Object.entries(trackShadowFloors).map(([trackKey, trackMesh]) => [trackKey, trackMesh.visible]));
+  const prevPrimaryProbeVis = probeCtrl.primary.group.visible;
+  const prevSecondaryProbeVis = probeCtrl.secondary.group.visible;
+  const prevFog = scene.fog;
+  const prevMainShadow = mainSession?.contactShadow?.visible ?? false;
+  const prevPeerShadow = peerSession?.contactShadow?.visible ?? false;
+  const prevMainModel = currentModel?.visible ?? false;
+  const prevPeerModel = peerModel?.visible ?? false;
+  const prevMainFlow = mainSession?.captureFlowVis(Boolean(studioExt.sliceEnabled && !isStillCondition())) ?? null;
+  const prevPeerFlow = peerSession?.captureFlowVis(Boolean(studioExt.sliceEnabled && !isPeerStillCondition())) ?? null;
+
+  try {
+    floor.visible = false;
+    for (const trackMesh of Object.values(trackShadowFloors)) trackMesh.visible = false;
+    probeCtrl.primary.group.visible = false;
+    probeCtrl.secondary.group.visible = false;
+    scene.fog = null;
+    if (mainSession?.contactShadow) mainSession.contactShadow.visible = false;
+    if (peerSession?.contactShadow) peerSession.contactShadow.visible = false;
+    if (prevMainFlow) mainSession.applyFlowVis(prevMainFlow, false);
+    if (prevPeerFlow) peerSession.applyFlowVis(prevPeerFlow, false);
+
+    if (curtainCompare.active && peerModel && currentModel) {
+      const splitX = Math.max(1, Math.min(width - 1, Math.round(width * curtainCompare.ratio)));
+      const leftIsMain = curtainSwapped;
+      renderer.setScissorTest(true);
+
+      currentModel.visible = leftIsMain;
+      peerModel.visible = !leftIsMain;
+      renderer.setScissor(0, 0, splitX, height);
+      renderer.render(scene, camera);
+
+      currentModel.visible = !leftIsMain;
+      peerModel.visible = leftIsMain;
+      renderer.setScissor(splitX, 0, Math.max(1, width - splitX), height);
+      renderer.render(scene, camera);
+
+      renderer.setScissorTest(false);
+    } else {
+      if (currentModel) currentModel.visible = true;
+      if (peerModel) peerModel.visible = false;
+      renderer.render(scene, camera);
+    }
+  } finally {
+    renderer.setScissorTest(false);
+    floor.visible = prevFloorVis;
+    for (const [trackKey, trackMesh] of Object.entries(trackShadowFloors)) trackMesh.visible = prevTrackVis[trackKey];
+    probeCtrl.primary.group.visible = prevPrimaryProbeVis;
+    probeCtrl.secondary.group.visible = prevSecondaryProbeVis;
+    scene.fog = prevFog;
+    if (currentModel) currentModel.visible = prevMainModel;
+    if (peerModel) peerModel.visible = prevPeerModel;
+    if (mainSession?.contactShadow) mainSession.contactShadow.visible = prevMainShadow;
+    if (peerSession?.contactShadow) peerSession.contactShadow.visible = prevPeerShadow;
+    if (prevMainFlow) mainSession.applyFlowVis(prevMainFlow, true);
+    if (prevPeerFlow) peerSession.applyFlowVis(prevPeerFlow, true);
+  }
+}
+
+function applySnapshotExtras(snapshot) {
+  if (!snapshot) return;
+  const extPatch = snapshot.studioExt || {};
+  if ('smokeRakeX' in extPatch) {
+    studioExt.smokeRakeX = extPatch.smokeRakeX;
+    if ($('smoke-rake-x')) {
+      $('smoke-rake-x').value = String(studioExt.smokeRakeX);
+      syncRangeFill($('smoke-rake-x'));
+    }
+    if ($('smoke-rake-x-value')) {
+      $('smoke-rake-x-value').textContent = `${studioExt.smokeRakeX >= 0 ? '+' : ''}${studioExt.smokeRakeX.toFixed(2)} m`;
+    }
+  }
+  if ('flowStyle' in extPatch) setFlowStyle(extPatch.flowStyle);
+  if ('sliceAxis' in extPatch) {
+    studioExt.sliceAxis = extPatch.sliceAxis;
+    document.querySelectorAll('[data-slice-axis]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.sliceAxis === studioExt.sliceAxis)));
+  }
+  if ('slicePosition' in extPatch) studioExt.slicePosition = extPatch.slicePosition;
+  if ('sliceMetric' in extPatch) {
+    studioExt.sliceMetric = extPatch.sliceMetric === 'vorticity' ? 'vorticity' : 'speed';
+    syncSliceMetricButtons(studioExt.sliceMetric);
+  }
+  syncSliceSlider();
+  if ('sliceEnabled' in extPatch) setSliceEnabled(extPatch.sliceEnabled);
+  if (snapshot.cameraPose) {
+    transition = null;
+    applyInstantOrbitPose(
+      new THREE.Vector3(...snapshot.cameraPose.position),
+      new THREE.Vector3(...snapshot.cameraPose.target),
+    );
+  }
+  if (snapshot.probe) {
+    pendingSnapshotProbe = { ...snapshot.probe };
+    if (!isStillCondition() && mainSession?.jobs?.ready) {
+      const queuedProbe = pendingSnapshotProbe;
+      pendingSnapshotProbe = null;
+      primaryProbeIsPeer = false;
+      probeCtrl.restore(mainSession, queuedProbe, 'A');
+    }
+  } else {
+    pendingSnapshotProbe = null;
+    setProbeEnabled(false);
+  }
+}
+
+async function restoreSnapshotFromHash(snapshot) {
+  if (!snapshot) return;
+  persistenceSuppressed = true;
+  showroomTour.stop();
+  if (curtainCompare.active) curtainCompare.deactivate();
+  const statePatch = snapshot.state || {};
+  const targetModel = statePatch.model && configs?.[statePatch.model] ? statePatch.model : (mainSession?.carId || state.model);
+  Object.assign(state, statePatch);
+  state.ambientWindMps = 0;
+  state.drsCurrent = state.drs;
+  state.wheelSpeedMps = state.groundSpeed / 3.6;
+  if (snapshot.cameraPose) {
+    savedCameraPose = {
+      environment: state.environment,
+      position: snapshot.cameraPose.position.slice(),
+      target: snapshot.cameraPose.target.slice(),
+    };
+  }
+  if (mainSession?.carId !== targetModel) {
+    await loadModel(targetModel, { preserveCamera: Boolean(snapshot.cameraPose) });
+  } else {
+    setEnvironment(state.environment, { preserveCamera: Boolean(snapshot.cameraPose), fromScenario: true });
+    showState();
+    const rig = getMainRig();
+    if (rig) {
+      applyRig(rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
+      renderer.shadowMap.needsUpdate = true;
+    }
+  }
+  applySnapshotExtras(snapshot);
+}
+
+const experimentCtrl = createExperimentController({
+  selectEl: $('experiment-select'),
+  toggleEl: $('experiment-toggle'),
+  shareEl: $('share-condition'),
+  onApplyPatch: patch => {
+    Object.assign(state, patch);
+    state.ambientWindMps = 0;
+    state.flow = true;
+    showState();
+  },
+  onActivityChange: isRunning => {
+    if (isRunning && showroomTour.active) showroomTour.stop();
+    updateActiveToolIndicators();
+  },
+  getSnapshotInput: () => ({
+    state: {
+      model: state.model,
+      groundSpeed: state.groundSpeed,
+      windAngle: state.windAngle,
+      steer: state.steer,
+      drs: state.drs,
+      environment: state.environment,
+      view: state.view,
+      freeMode: state.freeMode,
+      flow: state.flow,
+      flowDensity: state.flowDensity,
+    },
+    studioExt: {
+      flowStyle: studioExt.flowStyle,
+      smokeRakeX: studioExt.smokeRakeX,
+      sliceEnabled: studioExt.sliceEnabled,
+      sliceAxis: studioExt.sliceAxis,
+      slicePosition: studioExt.slicePosition,
+      sliceMetric: studioExt.sliceMetric === 'delta' ? 'speed' : studioExt.sliceMetric,
+    },
+    cameraPose: {
+      position: camera.position.toArray(),
+      target: orbit.target.toArray(),
+    },
+    probe: probeCtrl.enabled && probeCtrl.primary.pinned && !primaryProbeIsPeer ? probeCtrl.primary.pinnedRequest : null,
+  }),
+  onRestoreSnapshot: decoded => {
+    restoreSnapshotFromHash(decoded).catch(() => {});
+  },
+});
+
+function buildPhotoCapturePayload(withWatermark = studioExt.photoWatermark) {
+  const underCar = (!state.freeMode && state.view === 'floor') || camera.position.y < -.05;
+  const isSplit = curtainCompare.active && Boolean(peerSession?.model);
+  const peerState = isSplit
+    ? (baselineState ? { ...baselineState } : { ...state, model: peerSession.carId })
+    : null;
+  const peerForces = isSplit ? peerForcesMemo.read(peerSession.catalog, peerState) : null;
+  const splitLabel = isSplit
+    ? (baselineState
+      ? `${formatCurrentLabel(state.model)} vs ${formatBaselineLabel(baselineState)}`
+      : `${curtainCompare.leftCar.toUpperCase()} vs ${curtainCompare.rightCar.toUpperCase()} · SPLIT COMPARE`)
+    : null;
+  return {
+    renderer, scene, camera, worlds, state, forces: readForces(),
+    peerForces, peerState,
+    withWatermark,
+    underCar,
+    renderFrame: (width, height, isUnderCar) => renderSceneFrame(width, height, isUnderCar),
+    renderTransparentFrame: (width, height) => renderTransparentFrame(width, height),
+    splitLabel,
+    splitRatio: isSplit ? curtainCompare.ratio : null,
+    leftCar: isSplit ? curtainCompare.leftCar : null,
+    rightCar: isSplit ? curtainCompare.rightCar : null,
+    leftIsMain: isSplit ? curtainSwapped : null,
+    onRestore: () => applyFraming(),
+  };
+}
+
+// 7. Photo Mode (supports single-car AND live dual-car scissor curtain!)
 let photoStatusTimer = 0;
 $('photo-watermark')?.addEventListener('click', () => {
   studioExt.photoWatermark = !studioExt.photoWatermark;
@@ -2592,19 +2605,13 @@ $('photo-watermark')?.addEventListener('click', () => {
 $('photo-capture-btn')?.addEventListener('click', async () => {
   const statusEl = $('photo-status');
   clearTimeout(photoStatusTimer);
-  if (statusEl) statusEl.textContent = '正在渲染 2560×1440 高清 PNG…';
+  if (statusEl) {
+    const opts = getPhotoOptions();
+    const dims = resolvePhotoDimensions(opts.resolution, opts.aspect, renderer?.capabilities?.maxTextureSize || 4096);
+    statusEl.textContent = `正在渲染 ${dims.resolution.toUpperCase()} ${opts.transparent ? '透明' : '高清'} PNG (${dims.width}×${dims.height})…`;
+  }
   try {
-    const underCar = (!state.freeMode && state.view === 'floor') || camera.position.y < -.05;
-    const isSplit = curtainCompare.active && Boolean(peerModel);
-    const res = await capturePhoto2K({
-      renderer, scene, camera, worlds, state, forces: readForces(),
-      withWatermark: studioExt.photoWatermark,
-      underCar,
-      renderFrame: (w, h, u) => renderSceneFrame(w, h, u),
-      splitLabel: isSplit ? `${curtainCompare.leftCar.toUpperCase()} vs ${curtainCompare.rightCar.toUpperCase()} · SPLIT COMPARE` : null,
-      splitRatio: isSplit ? curtainCompare.ratio : null,
-      onRestore: () => applyFraming(),
-    });
+    const res = await capturePhoto2K(buildPhotoCapturePayload(studioExt.photoWatermark));
     if (statusEl && res) {
       statusEl.textContent = `已导出 ${res.filename} (${Math.round(res.bytes / 1024)} KB)`;
       photoStatusTimer = setTimeout(() => { if (statusEl) statusEl.textContent = ''; }, 5000);
@@ -2638,8 +2645,11 @@ function setHotspotsEnabled(enabled, { autoCollapse = false } = {}) {
 }
 $('hotspots-toggle')?.addEventListener('click', () => setHotspotsEnabled(!aeroHotspots.enabled, { autoCollapse: true }));
 
-async function resetToInitialState() {
+async function resetToInitialState({ resetModel = false } = {}) {
+  stopManualExperiment();
+  experimentCtrl.clearUrlHash();
   showroomTour.stop();
+  pendingSnapshotProbe = null;
   if (curtainCompare.active) curtainCompare.deactivate();
   setSliceEnabled(false);
   setProbeEnabled(false);
@@ -2650,9 +2660,10 @@ async function resetToInitialState() {
   setPanel(null);
   closeAllTelemetryPopovers();
   clearSavedCameraPose();
-  const activeModel = state.model || DEFAULT_CONFIG.model;
+  if (resetModel) resetDrawerPosition();
+  const targetModel = resetModel ? DEFAULT_CONFIG.model : (mainSession?.carId || state.model || DEFAULT_CONFIG.model);
   const envChanged = state.environment !== DEFAULT_CONFIG.environment;
-  applyOperatingDefaults({ includeFlow: true });
+  applyOperatingDefaults(state, { includeFlow: true });
   aeroAudio.syncDrs(state.drs);
   state.autoHide = DEFAULT_CONFIG.autoHide;
   $('auto-hide-toggle')?.setAttribute('aria-pressed', String(state.autoHide));
@@ -2661,10 +2672,11 @@ async function resetToInitialState() {
   state.view = DEFAULT_CONFIG.view;
   state.freeMode = DEFAULT_CONFIG.freeMode;
   showState();
-  if (!currentModel) {
-    await loadModel(activeModel);
+  if (!getMainModel() || (resetModel && mainSession?.carId !== targetModel)) {
+    await loadModel(targetModel);
     return;
   }
+  const rig = getMainRig();
   if (rig) {
     applyRig(rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
     renderer.shadowMap.needsUpdate = true;
@@ -2678,20 +2690,32 @@ async function resetToInitialState() {
 
 $('brand-home')?.addEventListener('click', e => {
   e.preventDefault();
-  resetToInitialState().catch(() => {});
+  resetToInitialState({ resetModel: false }).catch(() => {});
+});
+$('studio-reset')?.addEventListener('click', e => {
+  e.preventDefault();
+  resetToInitialState({ resetModel: true }).catch(() => {});
+});
+$('flow-dot')?.addEventListener('click', e => {
+  const detailEl = $('flow-detail');
+  if (!detailEl) return;
+  e.stopPropagation();
+  const nextHidden = !detailEl.hidden;
+  detailEl.hidden = nextHidden;
+  e.currentTarget.setAttribute('aria-expanded', String(!nextHidden));
+  if (!nextHidden) updateFlowDetail();
 });
 $('flow-retry').addEventListener('click', () => {
-  flowCatalog.retry();
-  flowJobs.reset();
-  if (curtainCompare.active) {
-    peerFlowCatalog?.retry();
-    peerFlowJobs?.reset();
-  }
+  mainSession?.retryFlow();
+  if (curtainCompare.active) peerSession?.retryFlow();
 });
-document.querySelectorAll('[data-flow-preset]').forEach(btn => {
-  btn.addEventListener('click', () => applyConditionTarget(FLOW_PRESETS[btn.dataset.flowPreset]));
+document.querySelectorAll('[data-flow-preset]').forEach(button => {
+  button.addEventListener('click', () => {
+    stopManualExperiment();
+    applyConditionTarget(FLOW_PRESETS[button.dataset.flowPreset]);
+  });
 });
-$('retry').addEventListener('click', () => loadModel(state.model).catch(() => {}));
+$('retry').addEventListener('click', () => loadModel(lastFailedModelId || state.model).catch(() => {}));
 $('credits-button').addEventListener('click', () => $('credits').showModal());
 $('close-credits').addEventListener('click', () => $('credits').close());
 $('credits').addEventListener('click', e => {
@@ -2725,46 +2749,29 @@ $('auto-hide-toggle')?.setAttribute('aria-pressed', String(state.autoHide));
 applyFraming();
 setEnvironment(state.environment);
 showState();
+sliceCoord.syncUi();
 persistenceReady = true;
-
-function captureFlowVis(layers, preview, smoke, slice, sliceWant) {
-  return {
-    whole: Boolean(layers?.whole?.group?.visible),
-    bottom: Boolean(layers?.bottom?.group?.visible),
-    side: Boolean(layers?.side?.group?.visible),
-    preview: Boolean(preview?.lines?.visible),
-    smoke: Boolean(smoke?.group?.visible),
-    slice: Boolean(sliceWant && slice?.hasData),
-  };
-}
-
-function applyFlowVis(layers, preview, smoke, slice, vis, show) {
-  if (layers?.whole) layers.whole.group.visible = show && vis.whole;
-  if (layers?.bottom) layers.bottom.group.visible = show && vis.bottom;
-  if (layers?.side) layers.side.group.visible = show && vis.side;
-  if (preview) preview.lines.visible = show && vis.preview;
-  if (smoke) smoke.group.visible = show && vis.smoke;
-  if (slice) slice.group.visible = show && vis.slice;
-}
 
 function renderSceneFrame(w, h, underCar) {
   worlds.render(camera, scene, !underCar);
   const showIndoorShadow = !underCar && !isTrackEnvironment(state.environment);
-  const sliceWant = Boolean(studioExt.sliceEnabled && (state.speed > 0 || state.wheelSpeedMps > 0));
+  const mainSliceWant = Boolean(studioExt.sliceEnabled && !isStillCondition());
+  const peerSliceWant = Boolean(studioExt.sliceEnabled && !isPeerStillCondition());
+  const currentModel = getMainModel();
+  const peerModel = peerSession?.model ?? null;
   if (curtainCompare.active && peerModel && currentModel) {
-    const mainLayers = { whole: airflow, bottom: underbody, side: sidepod };
-    const mainVis = captureFlowVis(mainLayers, flowPreview, flowSmoke, flowSlice, sliceWant);
-    const peerVis = captureFlowVis(peerFlowLayers, peerFlowPreview, peerFlowSmoke, peerFlowSlice, sliceWant);
+    const mainVis = mainSession.captureFlowVis(mainSliceWant);
+    const peerVis = peerSession.captureFlowVis(peerSliceWant);
     const splitX = Math.max(1, Math.min(w - 1, Math.round(w * curtainCompare.ratio)));
     const leftIsMain = curtainSwapped;
 
     const showSide = isMain => {
       currentModel.visible = isMain;
       peerModel.visible = !isMain;
-      if (mainContactShadow) mainContactShadow.visible = showIndoorShadow && isMain;
-      if (peerContactShadow) peerContactShadow.visible = showIndoorShadow && !isMain;
-      applyFlowVis(mainLayers, flowPreview, flowSmoke, flowSlice, mainVis, isMain);
-      applyFlowVis(peerFlowLayers, peerFlowPreview, peerFlowSmoke, peerFlowSlice, peerVis, !isMain);
+      if (mainSession.contactShadow) mainSession.contactShadow.visible = showIndoorShadow && isMain;
+      if (peerSession.contactShadow) peerSession.contactShadow.visible = showIndoorShadow && !isMain;
+      mainSession.applyFlowVis(mainVis, isMain);
+      peerSession.applyFlowVis(peerVis, !isMain);
     };
 
     renderer.setScissorTest(true);
@@ -2782,15 +2789,15 @@ function renderSceneFrame(w, h, underCar) {
     // Restore logical visibility for BOTH flow stacks (never corrupt peer slice/lines/smoke!)
     currentModel.visible = true;
     peerModel.visible = false;
-    if (mainContactShadow) mainContactShadow.visible = showIndoorShadow;
-    if (peerContactShadow) peerContactShadow.visible = false;
-    applyFlowVis(mainLayers, flowPreview, flowSmoke, flowSlice, mainVis, true);
-    applyFlowVis(peerFlowLayers, peerFlowPreview, peerFlowSmoke, peerFlowSlice, peerVis, true);
+    if (mainSession.contactShadow) mainSession.contactShadow.visible = showIndoorShadow;
+    if (peerSession.contactShadow) peerSession.contactShadow.visible = false;
+    mainSession.applyFlowVis(mainVis, true);
+    peerSession.applyFlowVis(peerVis, true);
   } else {
     if (peerModel) peerModel.visible = false;
-    if (mainContactShadow) mainContactShadow.visible = showIndoorShadow;
-    if (peerContactShadow) peerContactShadow.visible = false;
-    flowSlice.setVisible(sliceWant);
+    if (mainSession?.contactShadow) mainSession.contactShadow.visible = showIndoorShadow;
+    if (peerSession?.contactShadow) peerSession.contactShadow.visible = false;
+    mainSession?.setSliceVisible(mainSliceWant);
     renderer.render(scene, camera);
   }
 }
@@ -2825,31 +2832,43 @@ renderer.setAnimationLoop(now => {
     orbit.update();
   }
   updateAutoReveal(now, cameraSettled);
+  const prevDrsCurrent = state.drsCurrent;
   state.drsCurrent = reducedMotion ? state.drs : THREE.MathUtils.damp(state.drsCurrent, state.drs, 9, Math.min(elapsed, .5));
   if (Math.abs(state.drsCurrent - state.drs) < .001) state.drsCurrent = state.drs;
   updateDrsReadout();
+  if (state.drsCurrent !== prevDrsCurrent) updateCoverageGuidance();
   state.spin += state.wheelSpeedMps * dt;
+  const rig = getMainRig();
   if (rig && (rig._lastDrs !== state.drsCurrent || rig._lastSteer !== state.steer || rig._lastSpin !== state.spin)) {
     const shadowDirty = rig._lastDrs !== state.drsCurrent || rig._lastSteer !== state.steer;
     applyRig(rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
     if (shadowDirty) renderer.shadowMap.needsUpdate = true;
   }
-  if (curtainCompare.active && peerRig && (peerRig._lastDrs !== state.drsCurrent || peerRig._lastSteer !== state.steer || peerRig._lastSpin !== state.spin)) {
-    applyRig(peerRig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
+  const peerRig = peerSession?.rig ?? null;
+  if (curtainCompare.active && peerRig) {
+    if (baselineState) {
+      baselineSpin += baselineState.wheelSpeedMps * dt;
+      if (peerRig._lastDrs !== baselineState.drsCurrent || peerRig._lastSteer !== baselineState.steer || peerRig._lastSpin !== baselineSpin) {
+        applyRig(peerRig, { drs: baselineState.drsCurrent, steer: baselineState.steer, spin: baselineSpin });
+      }
+    } else if (peerRig._lastDrs !== state.drsCurrent || peerRig._lastSteer !== state.steer || peerRig._lastSpin !== state.spin) {
+      applyRig(peerRig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
+    }
   }
 
   flowMaterial.uniforms.clock.value += dt;
-  flowSmoke.setClock(flowMaterial.uniforms.clock.value);
-  peerFlowSmoke?.setClock(flowMaterial.uniforms.clock.value);
+  mainSession?.setSmokeClock(flowMaterial.uniforms.clock.value);
+  peerSession?.setSmokeClock(flowMaterial.uniforms.clock.value);
   showroomTour.update(dt, carTurntable.rotation.y);
-  flowJobs.update(state, rig, now);
-  if (curtainCompare.active && peerFlowJobs && peerRig && peerCarId) {
-    peerFlowJobs.update({ ...state, model: peerCarId }, peerRig, now);
+  mainSession?.update(state, now);
+  if (curtainCompare.active && peerSession?.rig && peerSession.carId) {
+    peerSession.update(getPeerEffectiveState(), now);
   }
   updateForcesDisplay();
-  if (isForcesPopoverOpen()) aeroCompare.render(flowCatalog, state);
+  const mainCatalog = getMainCatalog();
+  if (isForcesPopoverOpen() && mainCatalog) aeroCompare.render(mainCatalog, state);
   aeroAudio.update(state.speed, state.effWindAngle, state.drs);
-  flowProbe.updateOverlay(camera, viewport);
+  probeCtrl.updateOverlay();
   aeroHotspots.update(camera, rig, viewport);
 
   const prevForestReady = worlds.lastForestReady;
@@ -2880,21 +2899,41 @@ renderer.setAnimationLoop(now => {
 
 // Read-only diagnostics plus explicit controls for reproducible browser QA.
 window.aeroStudio = {
-  get ready() { return Boolean(rig); },
-  get airflow() { return { ...flowJobs.presented, visible: airflow.group.visible,
-    previewVisible: flowPreview.lines.visible, smokeVisible: flowSmoke.group.visible,
-    smokeLines: flowSmoke.count, sliceVisible: flowSlice.group.visible,
-    probeActive: flowProbe.enabled, probeResult: flowProbe.lastResult,
-    probeMarkerScale: flowProbe.markerGroup.scale.x,
-    workerPending: Boolean(flowJobs.sent), state: { ...state } }; },
+  get ready() { return Boolean(getMainRig()); },
+  get airflow() {
+    const jobs = mainSession?.jobs;
+    return {
+      ...jobs?.presented,
+      visible: Boolean(mainSession?.layers?.whole?.group?.visible),
+      previewVisible: Boolean(mainSession?.preview?.lines?.visible),
+      smokeVisible: Boolean(mainSession?.smoke?.group?.visible),
+      smokeLines: mainSession?.smoke?.count ?? 0,
+      sliceVisible: Boolean(mainSession?.slice?.group?.visible),
+      probeActive: probeCtrl.enabled,
+      probeResult: probeCtrl.primary.lastResult,
+      probeMarkerScale: probeCtrl.primary.markerGroup.scale.x,
+      probeSecondaryResult: probeCtrl.secondary.lastResult,
+      workerPending: Boolean(jobs?.sent),
+      statusTone: lastFlowStatusTone,
+      state: { ...state },
+    };
+  },
   get extensions() {
+    const sliceDiag = sliceCoord.getDiagnostics();
     return {
       flowStyle: studioExt.flowStyle,
       sliceEnabled: studioExt.sliceEnabled,
       sliceAxis: studioExt.sliceAxis,
       sliceMetric: studioExt.sliceMetric,
-      probeEnabled: flowProbe.enabled,
-      probePinned: flowProbe.pinned,
+      deltaActive: sliceDiag.deltaActive,
+      deltaPairKey: sliceDiag.deltaPairKey,
+      deltaReady: sliceDiag.deltaReady,
+      deltaLegendVisible: sliceDiag.deltaLegendVisible,
+      probeEnabled: probeCtrl.enabled,
+      probePinned: probeCtrl.primary.pinned,
+      probeActiveSlot: probeCtrl.activeSlot,
+      probeSecondaryPinned: probeCtrl.secondary.pinned,
+      probeHistoryCount: probeCtrl.history.length,
       hotspotsEnabled: aeroHotspots.enabled,
       tourActive: showroomTour.active,
       audioEnabled: aeroAudio.enabled,
@@ -2902,33 +2941,30 @@ window.aeroStudio = {
       curtainLeft: curtainCompare.leftCar,
       curtainRight: curtainCompare.rightCar,
       curtainRatio: curtainCompare.ratio,
-      curtainPeerReady: Boolean(peerModel),
-      curtainPeerFlowReady: Boolean(peerFlowJobs?.presented),
-      mainSliceHasData: Boolean(flowSlice.hasData),
-      peerSliceHasData: Boolean(peerFlowSlice?.hasData),
+      curtainPeerReady: Boolean(peerSession?.model),
+      curtainPeerFlowReady: Boolean(peerSession?.jobs?.presented),
+      mainSliceHasData: Boolean(mainSession?.slice?.hasData),
+      peerSliceHasData: Boolean(peerSession?.slice?.hasData),
       activeScenario: activeScenarioId,
+      baselineActive: Boolean(baselineState),
+      baselineCondition: baselineState ? { ...baselineState } : null,
+      experimentActive: experimentCtrl.experimentActive,
+      experimentAxis: experimentCtrl.experimentAxis,
+      lastShareHash: experimentCtrl.lastShareHash,
+      snapshotApplied: Boolean(initialHashSnapshot) || experimentCtrl.snapshotApplied,
+      persistenceSuppressed,
     };
   },
-  capturePhoto2K: (withWatermark = true) => {
-    const underCar = (!state.freeMode && state.view === 'floor') || camera.position.y < -.05;
-    const isSplit = curtainCompare.active && Boolean(peerModel);
-    return capturePhoto2K({
-      renderer, scene, camera, worlds, state, forces: readForces(), withWatermark,
-      underCar,
-      renderFrame: (w, h, u) => renderSceneFrame(w, h, u),
-      splitLabel: isSplit ? `${curtainCompare.leftCar.toUpperCase()} vs ${curtainCompare.rightCar.toUpperCase()} · SPLIT COMPARE` : null,
-      splitRatio: isSplit ? curtainCompare.ratio : null,
-      onRestore: () => applyFraming(),
-    });
-  },
+  capturePhoto2K: (withWatermark = true) => capturePhoto2K(buildPhotoCapturePayload(withWatermark)),
   get forces() { return readForces(); },
   get turntable() { return { carYawDeg: THREE.MathUtils.radToDeg(carTurntable.rotation.y), environmentYawDeg: THREE.MathUtils.radToDeg(worlds.turntableYaw), fanPosition: worlds.root?.userData.fan?.getWorldPosition(new THREE.Vector3()).toArray() || null }; },
-  get sidepod() { return { visible: sidepod.group.visible, lines: sidepod.count, stops: sidepod.stops }; },
-  get underbody() { return { visible: underbody.group.visible, lines: underbody.count, stops: underbody.stops }; },
+  get sidepod() { return { visible: Boolean(mainSession?.layers?.side?.group?.visible), lines: mainSession?.layers?.side?.count ?? 0, stops: mainSession?.layers?.side?.stops }; },
+  get underbody() { return { visible: Boolean(mainSession?.layers?.bottom?.group?.visible), lines: mainSession?.layers?.bottom?.count ?? 0, stops: mainSession?.layers?.bottom?.stops }; },
   setEnvironment,
   setPanel,
+  resetWorkspace: () => resetToInitialState({ resetModel: true }),
   get environment() { return { name: worlds.kind, metadata: worlds.root?.userData.metadata, forestReady: worlds.root?.userData.forestReady, forestError: worlds.root?.userData.forestError, treeCount: worlds.root?.userData.treeCount, forestTriangles: worlds.root?.userData.forestTriangles }; },
-  get modelId() { return rig?.config.id; },
+  get modelId() { return getMainRig()?.config.id; },
   get metrics() {
     return {
       fps,
@@ -2942,8 +2978,8 @@ window.aeroStudio = {
       height: viewport.clientHeight,
     };
   },
-  get inspection() { return rig ? inspectRig(rig) : null; },
-  get bounds() { return currentModel ? new THREE.Box3().setFromObject(currentModel).getSize(new THREE.Vector3()).toArray() : null; },
+  get inspection() { const r = getMainRig(); return r ? inspectRig(r) : null; },
+  get bounds() { const m = getMainModel(); return m ? new THREE.Box3().setFromObject(m).getSize(new THREE.Vector3()).toArray() : null; },
   get camera() { return { position: camera.position.toArray(), target: orbit.target.toArray(), freeMode: state.freeMode, view: state.view, orbitEnabled: orbit.enabled }; },
   async selectModel(id) { await loadModel(id); },
   setView: (name, instant = false) => setView(name, instant, false),
@@ -2954,6 +2990,8 @@ window.aeroStudio = {
     markFreeCameraActive();
   },
   pickAt(x, y) {
+    const currentModel = getMainModel();
+    if (!currentModel) return [];
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2(x / viewport.clientWidth * 2 - 1, 1 - y / viewport.clientHeight * 2), camera);
     return ray.intersectObject(currentModel, true).slice(0, 8).map(hit => ({
@@ -2972,11 +3010,13 @@ window.aeroStudio = {
     if (pose.groundSpeed !== undefined) state.groundSpeed = THREE.MathUtils.clamp(pose.groundSpeed, 0, 350);
     state.drsCurrent = state.drs;
     showState();
+    const rig = getMainRig();
     if (rig) applyRig(rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
-    if (curtainCompare.active && peerRig) applyRig(peerRig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
+    if (curtainCompare.active && peerSession?.rig) applyRig(peerSession.rig, { drs: state.drsCurrent, steer: state.steer, spin: state.spin });
     renderer.shadowMap.needsUpdate = true;
   },
   runKinematicChecks() {
+    const rig = getMainRig();
     const saved = { ...state }, results = [];
     for (const drs of [0, .25, .5, .75, 1]) for (const steer of [-18, 0, 18]) {
       applyRig(rig, { drs, steer, spin: .8 });
@@ -2996,7 +3036,10 @@ try {
   const manifest = await response.json();
   configs = Object.fromEntries(manifest.map(c => [c.id, c]));
   const initialModel = configs[state.model] ? state.model : (configs.rb16b ? 'rb16b' : manifest[0]?.id);
-  await loadModel(initialModel);
+  await loadModel(initialModel, { preserveCamera: Boolean(initialHashSnapshot?.cameraPose) });
+  if (initialHashSnapshot) {
+    applySnapshotExtras(initialHashSnapshot);
+  }
 } catch (error) {
   $('loading').classList.add('hidden');
   $('error').hidden = false;

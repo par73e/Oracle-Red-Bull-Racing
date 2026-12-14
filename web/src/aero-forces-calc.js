@@ -1,20 +1,10 @@
-import { interpolateForces, selectCoverage, synthesizeForces } from './flow-catalog.js';
+import { rawForcesFromCatalog } from './flow-catalog.js';
+export { rawForcesFromCatalog };
 
 export const F1_REF_180 = Object.freeze({
   rb19: { downforce: 6355, drag: 1920 },
   rb16b: { downforce: 5895, drag: 1860 },
 });
-
-export function rawForcesFromCatalog(catalog, condition) {
-  if (!catalog || catalog.car !== condition.model) return undefined;
-  const { mode, sources } = selectCoverage(catalog, condition.coordinates);
-  if (mode === 'exact' && sources[0].node.forces) return { ...sources[0].node.forces, mode };
-  if (mode === 'interpolated' && sources.every(({ node }) => node.forces)
-      && catalog.forceSegments.has(sources.map(source => source.node.id).join(':'))) {
-    return { mode, ...interpolateForces(sources, condition.coordinates[0]) };
-  }
-  return synthesizeForces(catalog, condition.coordinates);
-}
 
 export function computeCalibratedForces(catalog, condition, loadingCatalog = false) {
   if (condition.speed === 0 && condition.wheelSpeedMps === 0) {

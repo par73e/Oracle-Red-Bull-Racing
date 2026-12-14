@@ -373,11 +373,47 @@ async function readAsset(file, sha256, size, signal) {
   return bytes;
 }
 
+export function rawForcesFromCatalog(catalog, condition) {
+  if (!catalog || catalog.car !== condition.model) return undefined;
+  const { mode, sources } = selectCoverage(catalog, condition.coordinates);
+  if (mode === 'exact' && sources[0].node.forces) return { ...sources[0].node.forces, mode };
+  if (mode === 'interpolated' && sources.every(({ node }) => node.forces)
+      && catalog.forceSegments.has(sources.map(source => source.node.id).join(':'))) {
+    return { mode, ...interpolateForces(sources, condition.coordinates[0]) };
+  }
+  return synthesizeForces(catalog, condition.coordinates);
+}
+
 export class FlowCatalog {
   constructor(onCatalogReady = null) {
     this.onCatalogReady = onCatalogReady;
     this.peerCatalogs = new Map();
     this.peerPending = new Map();
+    this.peerControllers = new Map();
+    this._cacheVersion = 0;
+    this._lastSelectKey = null;
+    this._lastSelectVersion = -1;
+    this._lastSelectResult = null;
+  }
+
+  _bumpCache() {
+    this._cacheVersion++;
+    this._lastSelectKey = null;
+    this._lastSelectResult = null;
+  }
+
+  dispose() {
+    this.controller?.abort();
+    this.controller = null;
+    for (const ctrl of this.peerControllers.values()) ctrl.abort();
+    this.peerControllers.clear();
+    this.peerPending.clear();
+    this.pending?.clear();
+    this.failures?.clear();
+    this.cache?.clear();
+    this.loadingCatalog = false;
+    this._prewarmedCar = null;
+    this._bumpCache();
   }
 
   getCatalog(car) {
@@ -394,61 +430,84 @@ export class FlowCatalog {
       const existing = this.peerPending.get(car);
       return onReady ? existing.then(c => { if (c) onReady(c); return c; }) : existing;
     }
+    const ctrl = new AbortController();
+    this.peerControllers.set(car, ctrl);
     const p = (async () => {
       try {
+        const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
         const response = await fetch(`/flow/${car}/display/manifest.json`, {
           cache: 'no-cache',
-          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          signal,
         });
-        if (!response.ok) return null;
+        if (!response.ok || ctrl.signal.aborted) return null;
         const catalog = readCatalog(await response.json(), car);
+        if (ctrl.signal.aborted) return null;
         this.peerCatalogs.set(car, catalog);
         onReady?.(catalog);
         return catalog;
       } catch {
         return null;
       } finally {
-        this.peerPending.delete(car);
+        if (this.peerControllers.get(car) === ctrl) this.peerControllers.delete(car);
+        if (this.peerPending.get(car) === p) this.peerPending.delete(car);
       }
     })();
     this.peerPending.set(car, p);
     return p;
   }
 
-  load(car) {
+  load(car, externalSignal = null) {
     this.controller?.abort();
-    this.controller = new AbortController();
+    const controller = new AbortController();
+    this.controller = controller;
     this.car = car;
     this.cache = new Map();
     this.pending = new Map();
     this.failures = new Set();
-    // Preserve any previously loaded manifest in peerCatalogs before switching primary catalog
+    this._prewarmedCar = null;
     if (this.catalog?.car) this.peerCatalogs.set(this.catalog.car, this.catalog);
     this.catalog = null;
-    const generation = this.controller.signal;
+    this._bumpCache();
+    const generation = controller.signal;
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal?.aborted) {
+      controller.abort();
+      this.loadingCatalog = false;
+      return Promise.resolve(null);
+    }
+    externalSignal?.addEventListener?.('abort', onExternalAbort, { once: true });
     this.loadingCatalog = true;
+    const isCancelled = () => generation.aborted || Boolean(externalSignal?.aborted);
     const attempt = async () => {
       const signal = AbortSignal.any([generation, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
       const response = await fetch(`/flow/${car}/display/manifest.json`, { cache: 'no-cache', signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const catalog = readCatalog(await response.json(), car);
-      if (!generation.aborted) {
-        this.catalog = catalog;
-        this.peerCatalogs.set(car, catalog);
-        this.onCatalogReady?.(catalog);
-      }
+      if (isCancelled()) return null;
+      this.catalog = catalog;
+      this.peerCatalogs.set(car, catalog);
+      this._bumpCache();
+      this.onCatalogReady?.(catalog);
+      return catalog;
     };
-    attempt().catch(() => generation.aborted || attempt()).catch(() => {}).finally(() => {
-      if (this.controller.signal === generation) this.loadingCatalog = false;
-    });
+    return attempt()
+      .catch(() => (isCancelled() ? null : attempt()))
+      .catch(() => null)
+      .finally(() => {
+        externalSignal?.removeEventListener?.('abort', onExternalAbort);
+        if (this.controller?.signal === generation) this.loadingCatalog = false;
+      });
   }
 
   retry() {
-    if (!this.catalog) this.load(this.car);
-    else this.failures.clear();
+    if (!this.catalog) return this.load(this.car);
+    this.failures.clear();
+    this._bumpCache();
+    return Promise.resolve(this.catalog);
   }
 
   request(node) {
+    if (!this.catalog || !this.controller || this.controller.signal.aborted) return;
     if (this.pending.has(node.id) || this.failures.has(node.id) || this.cache.has(node.id)) return;
     const generation = this.controller.signal;
     const cells = this.catalog.grids[node.grid].shape.reduce((a, b) => a * b, 1);
@@ -464,38 +523,38 @@ export class FlowCatalog {
       if (generation.aborted) return;
       this.cache.set(node.id, { id: node.id, velocity, mask: new Uint8Array(validity) });
       if (this.cache.size > 48) this.cache.delete(this.cache.keys().next().value);
+      this._bumpCache();
     };
     this.pending.set(node.id, attempt().catch(() => generation.aborted || attempt()).catch(() => {
-      if (!generation.aborted) this.failures.add(node.id);
+      if (!generation.aborted) {
+        this.failures.add(node.id);
+        this._bumpCache();
+      }
     }).finally(() => {
       if (!generation.aborted) this.pending.delete(node.id);
     }));
   }
 
   prewarmCore() {
-    if (!this.catalog || this._prewarmedCar === this.car) return;
+    if (!this.catalog || !this.controller || this.controller.signal.aborted || this._prewarmedCar === this.car) return;
     this._prewarmedCar = this.car;
-    const generation = this.controller?.signal;
+    const generation = this.controller.signal;
     const ids = ['low', 'high', 'open', 'left', 'right'].filter(id => this.catalog.byId.has(id));
     (async () => {
       for (let i = 0; i < ids.length; i += 2) {
-        if (generation?.aborted) return;
+        if (generation.aborted || !this.catalog) return;
         const batch = ids.slice(i, i + 2);
-        batch.forEach(id => this.request(this.catalog.byId.get(id)));
-        await Promise.all(batch.map(id => this.pending.get(id)).filter(Boolean));
+        batch.forEach(id => {
+          const node = this.catalog?.byId.get(id);
+          if (node) this.request(node);
+        });
+        await Promise.all(batch.map(id => this.pending?.get(id)).filter(Boolean));
       }
     })();
   }
 
   forcesAt(condition) {
-    if (this.catalog?.car !== condition.model) return undefined;
-    const { mode, sources } = selectCoverage(this.catalog, condition.coordinates);
-    if (mode === 'exact' && sources[0].node.forces) return { ...sources[0].node.forces, mode };
-    if (mode === 'interpolated' && sources.every(({ node }) => node.forces)
-        && this.catalog.forceSegments.has(sources.map(source => source.node.id).join(':'))) {
-      return { mode, ...interpolateForces(sources, condition.coordinates[0]) };
-    }
-    return synthesizeForces(this.catalog, condition.coordinates);
+    return rawForcesFromCatalog(this.catalog, condition);
   }
 
   axisCoverage(state, axis) {
@@ -511,8 +570,17 @@ export class FlowCatalog {
   select(condition, { deferFetch = false } = {}) {
     if (!this.catalog) return { mode: this.loadingCatalog ? 'loading' : 'error' };
     if (this.catalog.car !== condition.model) return { mode: 'unsupported' };
+    const selectKey = `${condition.model}|${condition.coordinates.join(',')}`;
+    if (this._lastSelectResult && this._lastSelectKey === selectKey && this._lastSelectVersion === this._cacheVersion) {
+      return this._lastSelectResult;
+    }
     const selection = resolveCoverage(this.catalog, condition.coordinates);
-    if (!selection.sources) return selection;
+    if (!selection.sources) {
+      this._lastSelectKey = selectKey;
+      this._lastSelectVersion = this._cacheVersion;
+      this._lastSelectResult = selection;
+      return selection;
+    }
     const requiredMap = new Map();
     for (const source of selection.sources) requiredMap.set(source.node.id, source.node);
     for (const delta of selection.deltas ?? []) {
@@ -530,6 +598,10 @@ export class FlowCatalog {
       this.cache.set(node.id, field);
       return field;
     });
-    return { ...selection, fields };
+    const out = { ...selection, fields };
+    this._lastSelectKey = selectKey;
+    this._lastSelectVersion = this._cacheVersion;
+    this._lastSelectResult = out;
+    return out;
   }
 }

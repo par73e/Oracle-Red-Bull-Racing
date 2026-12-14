@@ -36,6 +36,7 @@
     </div>
     <div id="active-pills" class="active-pills stage-overlay" hidden role="region" aria-label="当前开启的视口分析工具"></div>
     <div id="probe-readout" class="probe-readout stage-overlay" hidden aria-live="polite"></div>
+    <div id="probe-readout-b" class="probe-readout probe-readout-b stage-overlay" hidden aria-live="polite"></div>
     <div id="hotspot-layer" class="hotspot-layer stage-overlay" hidden></div>
     <aside id="hotspot-card" class="hotspot-card stage-overlay" hidden aria-live="polite"></aside>
     <div id="scenario-banner" class="scenario-banner stage-overlay" hidden aria-live="polite">
@@ -110,7 +111,7 @@
                 <span>空气阻力</span><strong id="hud-drag-value">—</strong>
                 <span>侧向气动力 (Fy)</span><strong id="hud-side-value">—</strong>
                 <span>升阻比 (L/D)</span><strong id="hud-ld-ratio">—</strong>
-                <span>OpenFOAM 原始积分</span><strong id="hud-raw-forces">—</strong>
+                <span id="hud-raw-label">OpenFOAM 原始积分</span><strong id="hud-raw-forces">—</strong>
               </div>
             </div>
             <div id="forces-tab-compare" class="forces-tab-pane" hidden>
@@ -275,6 +276,11 @@
             <div class="segmented" role="group" aria-label="切面物理量" style="margin-top:8px">
               <button type="button" data-slice-metric="speed" aria-pressed="true">局部速度 |U|</button>
               <button type="button" data-slice-metric="vorticity" aria-pressed="false">涡量 |∇×U|</button>
+              <button type="button" data-slice-metric="delta" aria-pressed="false" aria-disabled="true" disabled title="进入左右卷帘对比后可切换差分切面">差分 Δ|U|</button>
+            </div>
+            <div id="slice-delta-legend" class="slice-delta-legend" hidden>
+              <div class="slice-delta-bar"><span>−20 m/s</span><i aria-hidden="true"></i><span>+20 m/s</span></div>
+              <p class="mini-note">卷帘当前车减对比侧（蓝负红正，±20 m/s）</p>
             </div>
           </div>
         </div>
@@ -284,7 +290,11 @@
             <span id="probe-toggle-label">空间虚拟皮托管探针</span>
             <button id="probe-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="probe-toggle-label"><i aria-hidden="true"></i></button>
           </div>
-          <p class="mini-note">开启后悬停车身或 PIV 切面实时读风速，单击可钉住测点随滑块联动。</p>
+          <div class="probe-actions">
+            <button id="probe-slot-b" type="button" class="chip" aria-pressed="false" title="切换下一次点击为 B 探针取点，再次点击切回 A">B 探针取点</button>
+          </div>
+          <div id="probe-comparison" class="probe-comparison" hidden aria-live="polite"></div>
+          <p class="mini-note">开启后悬停车身或 PIV 切面实时读风速，单击钉住 A 测点；点「B 探针取点」可钉住第二测点对比 B − A 差值。</p>
         </div>
 
         <div class="control-group switch-row">
@@ -297,6 +307,10 @@
           <div class="compare-actions">
             <button id="compare-swap-btn" type="button" class="chip">瞬切对比车型</button>
             <button id="compare-curtain-btn" type="button" class="chip" aria-pressed="false">左右实时卷帘</button>
+          </div>
+          <div class="compare-actions compare-baseline-actions">
+            <button id="baseline-pin" type="button" class="chip" aria-pressed="false" title="固定当前工况为同车基准并进入左右卷帘对比">固定同车基准</button>
+            <button id="baseline-clear" type="button" class="chip" hidden title="清除同车基准并退出同车卷帘">清除基准</button>
           </div>
           <p class="mini-note">卷帘模式中主车居右、对比车居左，旋转与 WASD 双车同步；完整数据表与极曲线请点右上角「下压力」胶囊查看。</p>
         </div>
@@ -319,12 +333,58 @@
         </div>
 
         <div class="control-group">
-          <button id="photo-capture-btn" type="button" class="primary-action">导出 2K 高清 PNG (2560×1440)</button>
-          <div class="switch-row" style="margin-top:10px">
-            <span id="photo-wm-label">2K 拍照叠加遥测水印</span>
+          <div class="label-row"><span>自动扫参实验</span></div>
+          <div class="explore-inline">
+            <select id="experiment-select" class="compact-select" aria-label="选择自动扫参变量">
+              <option value="speed">风洞风速 (50–350 km/h)</option>
+              <option value="yaw">偏航角 (-90° ~ +90°)</option>
+              <option value="drs">DRS 尾翼开关</option>
+              <option value="steer">前轮转向 (-18° ~ +18°)</option>
+            </select>
+            <button id="experiment-toggle" type="button" class="chip" aria-pressed="false">开始扫参</button>
+          </div>
+        </div>
+
+        <div class="control-group">
+          <div class="label-row"><span>高清摄影导出</span><output id="photo-spec-output">2K · 16:9</output></div>
+          <div class="photo-options-grid">
+            <div class="segmented" id="photo-resolution" role="group" aria-label="导出分辨率">
+              <button type="button" data-photo-res="2k" aria-pressed="true">2K</button>
+              <button type="button" data-photo-res="4k" aria-pressed="false">4K</button>
+            </div>
+            <div class="segmented" id="photo-aspect" role="group" aria-label="画面画幅比例">
+              <button type="button" data-photo-aspect="16:9" aria-pressed="true">16:9</button>
+              <button type="button" data-photo-aspect="21:9" aria-pressed="false">21:9</button>
+              <button type="button" data-photo-aspect="9:16" aria-pressed="false">9:16</button>
+            </div>
+          </div>
+          <div class="photo-focal-row">
+            <label for="photo-focal">摄影焦距</label>
+            <select id="photo-focal" class="compact-select" aria-label="摄影等效焦距">
+              <option value="auto">当前视角</option>
+              <option value="24">24 mm 广角</option>
+              <option value="35">35 mm 纪实</option>
+              <option value="50">50 mm 标准</option>
+              <option value="85">85 mm 长焦</option>
+            </select>
+          </div>
+          <div class="switch-row photo-switch-row">
+            <span id="photo-transparent-label">透明背景车辆导出</span>
+            <button id="photo-transparent" type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="photo-transparent-label"><i aria-hidden="true"></i></button>
+          </div>
+          <div class="switch-row photo-switch-row">
+            <span id="photo-wm-label">拍照叠加遥测水印</span>
             <button id="photo-watermark" type="button" class="switch" role="switch" aria-checked="true" aria-labelledby="photo-wm-label"><i aria-hidden="true"></i></button>
           </div>
+          <button id="photo-capture-btn" type="button" class="primary-action" style="margin-top:10px">导出 2K 高清 PNG (2560×1440)</button>
           <p id="photo-status" class="mini-note"></p>
+        </div>
+
+        <div class="control-group">
+          <div class="explore-actions">
+            <button id="share-condition" type="button" class="chip" title="复制当前工况链接以便复现与分享">分享工况链接</button>
+            <button id="studio-reset" type="button" class="chip" title="重置车型、场景、机位、工况与分析工具至默认状态">工作台复位</button>
+          </div>
         </div>
       </section>
     </aside>
@@ -402,10 +462,11 @@
 
       <div class="hud-right">
         <div class="flow-state">
-          <span class="status-dot" id="flow-dot" data-tone="loading"></span>
+          <button type="button" class="status-dot" id="flow-dot" data-tone="loading" aria-expanded="false" aria-controls="flow-detail" aria-label="查看气流求解与缓存详情" title="查看气流求解与缓存详情"></button>
           <span id="flow-status" role="status">正在准备气流…</span>
           <button id="flow-retry" class="chip" aria-label="重新加载气流数据" hidden>重试</button>
         </div>
+        <div id="flow-detail" class="flow-detail" role="region" aria-label="气流求解与缓存详情" hidden></div>
       </div>
     </footer>
 

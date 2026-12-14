@@ -16,9 +16,11 @@ const RING_OUTER_RADIUS_M = 0.046;
 const TARGET_RING_RADIUS_PX = 9.0; // Crisp ~18 px diameter regardless of zoom distance
 
 export class FlowProbe {
-  constructor(parent, overlayEl) {
+  constructor(parent, overlayEl, options = {}) {
     this.parent = parent;
     this.overlay = overlayEl;
+    this.slot = options.slot === 'B' ? 'B' : 'A';
+    this.showSlotBadge = Boolean(options.showSlotBadge);
     this.enabled = false;
     this.pinned = false;
     this.pinnedRequest = null;
@@ -28,17 +30,18 @@ export class FlowProbe {
     this.raycaster.firstHitOnly = true;
 
     this.group = new T.Group();
-    this.group.name = 'VIRTUAL_PITOT_PROBE';
+    this.group.name = this.slot === 'B' ? 'VIRTUAL_PITOT_PROBE_B' : 'VIRTUAL_PITOT_PROBE';
     this.group.visible = false;
     parent?.add(this.group);
 
-    // Distance-compensated marker group (ring + center core dot)
     this.markerGroup = new T.Group();
     this.group.add(this.markerGroup);
 
+    const ringColor = options.ringColor ?? (this.slot === 'B' ? 0xffb84d : 0x38e8ff);
+    const arrowColor = options.arrowColor ?? (this.slot === 'B' ? 0xff6b35 : 0xff5a57);
     const ring = new T.Mesh(
       new T.RingGeometry(0.030, RING_OUTER_RADIUS_M, 28),
-      new T.MeshBasicMaterial({ color: 0x38e8ff, side: T.DoubleSide, transparent: true, opacity: 0.94, depthTest: false }),
+      new T.MeshBasicMaterial({ color: ringColor, side: T.DoubleSide, transparent: true, opacity: 0.94, depthTest: false }),
     );
     ring.renderOrder = 10;
     this.ring = ring;
@@ -49,9 +52,10 @@ export class FlowProbe {
       new T.MeshBasicMaterial({ color: 0xffffff, depthTest: false }),
     );
     core.renderOrder = 11;
+    this.core = core;
     this.markerGroup.add(core);
 
-    this.arrow = new T.ArrowHelper(new T.Vector3(0, 0, -1), new T.Vector3(0, 0, 0), 0.34, 0xff5a57, 0.088, 0.05);
+    this.arrow = new T.ArrowHelper(new T.Vector3(0, 0, -1), new T.Vector3(0, 0, 0), 0.34, arrowColor, 0.088, 0.05);
     this.arrow.renderOrder = 10;
     this.group.add(this.arrow);
   }
@@ -153,18 +157,16 @@ export class FlowProbe {
   applyResult(result, refSpeedMps, carLabel = null) {
     if (!this.enabled) return;
     if (!result?.valid) {
-      if (!this.pinned) {
-        this.clearResult();
-      }
+      this.clearResult();
       return;
     }
     this.lastResult = { ...result, refSpeedMps, carLabel };
-    const [x, y, z] = result.point;
-    this.group.position.set(x, y, z);
-    const [vx, vy, vz] = result.velocity;
-    const len = Math.hypot(vx, vy, vz);
+    const [posX, posY, posZ] = result.point;
+    this.group.position.set(posX, posY, posZ);
+    const [velX, velY, velZ] = result.velocity;
+    const len = Math.hypot(velX, velY, velZ);
     if (len > 1e-4) {
-      _dir.set(vx / len, vy / len, vz / len);
+      _dir.set(velX / len, velY / len, velZ / len);
       this.arrow.setDirection(_dir);
       this.baseArrowLen = T.MathUtils.clamp(0.18 + (len / Math.max(refSpeedMps, 10)) * 0.28, 0.18, 0.52);
       this.arrow.setLength(this.baseArrowLen, this.baseArrowLen * 0.26, this.baseArrowLen * 0.14);
@@ -175,19 +177,18 @@ export class FlowProbe {
     this.group.visible = true;
   }
 
-  updateOverlay(camera, viewportEl) {
+  updateOverlay(camera, viewportEl, avoidRect = null) {
     if (!this.enabled || !this.group.visible || !this.lastResult || !this.overlay || !viewportEl) {
       if (this.overlay) this.overlay.hidden = true;
-      return;
+      return null;
     }
     this.parent.updateMatrixWorld(true);
     _world.copy(this.group.position).applyMatrix4(this.parent.matrixWorld);
 
-    // Constant screen-space apparent sizing for marker ring/dot + gentle distance scaling for arrow
     const dist = Math.max(0.2, camera.position.distanceTo(_world));
-    const h = Math.max(1, viewportEl.clientHeight);
-    const w = Math.max(1, viewportEl.clientWidth);
-    const metersPerPx = (2 * dist * Math.tan(T.MathUtils.degToRad(camera.fov * 0.5))) / h;
+    const viewHeight = Math.max(1, viewportEl.clientHeight);
+    const viewWidth = Math.max(1, viewportEl.clientWidth);
+    const metersPerPx = (2 * dist * Math.tan(T.MathUtils.degToRad(camera.fov * 0.5))) / viewHeight;
     const markerScale = T.MathUtils.clamp((TARGET_RING_RADIUS_PX * metersPerPx) / RING_OUTER_RADIUS_M, 0.12, 1.45);
     this.markerGroup.scale.setScalar(markerScale);
     this.markerGroup.quaternion.copy(camera.quaternion);
@@ -200,34 +201,83 @@ export class FlowProbe {
     _world.project(camera);
     if (_world.z > 1 || _world.z < -1) {
       this.overlay.hidden = true;
-      return;
+      return null;
     }
-    const px = (_world.x * 0.5 + 0.5) * w;
-    const py = (-_world.y * 0.5 + 0.5) * h;
-    const r = this.lastResult;
-    const ratio = r.refSpeedMps > 0.5 ? r.speedMps / r.refSpeedMps : 0;
-    const ratioText = r.refSpeedMps > 0.5 ? `${ratio.toFixed(2)}× 来流` : '局部流动';
-    const [x, y, z] = r.point;
-    const contentKey = `${r.carLabel || ''}|${Math.round(r.speedKmh)}|${r.speedMps.toFixed(1)}|${ratioText}|${r.yawDeg.toFixed(1)}|${x.toFixed(2)}|${y.toFixed(2)}|${z.toFixed(2)}|${this.pinned ? 1 : 0}`;
+    const projX = (_world.x * 0.5 + 0.5) * viewWidth;
+    const projY = (-_world.y * 0.5 + 0.5) * viewHeight;
+    const res = this.lastResult;
+    const ratio = res.refSpeedMps > 0.5 ? res.speedMps / res.refSpeedMps : 0;
+    const ratioText = res.refSpeedMps > 0.5 ? `${ratio.toFixed(2)}× 来流` : '局部流动';
+    const [posX, posY, posZ] = res.point;
+    const slotBadge = this.showSlotBadge || this.slot === 'B' ? `<em class="probe-slot" data-slot="${this.slot}">${this.slot}</em>` : '';
+    const contentKey = `${this.slot}|${this.showSlotBadge ? 1 : 0}|${res.carLabel || ''}|${Math.round(res.speedKmh)}|${res.speedMps.toFixed(1)}|${ratioText}|${res.yawDeg.toFixed(1)}|${posX.toFixed(2)}|${posY.toFixed(2)}|${posZ.toFixed(2)}|${this.pinned ? 1 : 0}`;
     if (this._lastHtmlKey !== contentKey) {
       this._lastHtmlKey = contentKey;
-      const carBadge = r.carLabel ? `<em class="probe-car">${r.carLabel}</em>` : '';
+      const carBadge = res.carLabel ? `<em class="probe-car">${res.carLabel}</em>` : '';
       this.overlay.innerHTML =
-        `<div class="probe-head">${carBadge}<strong>${Math.round(r.speedKmh)} km/h</strong><span>${r.speedMps.toFixed(1)} m/s</span>`
+        `<div class="probe-head">${slotBadge}${carBadge}<strong>${Math.round(res.speedKmh)} km/h</strong><span>${res.speedMps.toFixed(1)} m/s</span>`
         + (this.pinned ? '<em class="probe-pin">已钉住</em>' : '')
-        + `</div><div class="probe-sub">${ratioText} · 偏转 ${r.yawDeg >= 0 ? '+' : ''}${r.yawDeg.toFixed(1)}°</div>`
-        + `<div class="probe-coords">X ${x.toFixed(2)} · Y ${y.toFixed(2)} · Z ${z.toFixed(2)} m</div>`;
+        + `</div><div class="probe-sub">${ratioText} · 偏转 ${res.yawDeg >= 0 ? '+' : ''}${res.yawDeg.toFixed(1)}°</div>`
+        + `<div class="probe-coords">X ${posX.toFixed(2)} · Y ${posY.toFixed(2)} · Z ${posZ.toFixed(2)} m</div>`;
     }
     this.overlay.hidden = false;
-    // Viewport-safe edge auto-flip & clamping so readout never clips off-screen
-    const rw = this.overlay.offsetWidth || 190;
-    const rh = this.overlay.offsetHeight || 64;
-    let tx = px + 16;
-    let ty = py - rh * 0.55;
-    if (tx + rw > w - 12) tx = px - rw - 16;
-    if (ty < 64) ty = py + 16;
-    tx = T.MathUtils.clamp(tx, 12, Math.max(12, w - rw - 12));
-    ty = T.MathUtils.clamp(ty, 64, Math.max(64, h - rh - 82));
-    this.overlay.style.transform = `translate3d(${Math.round(tx)}px, ${Math.round(ty)}px, 0)`;
+    const boxWidth = this.overlay.offsetWidth || 190;
+    const boxHeight = this.overlay.offsetHeight || 64;
+    const minLeft = 12;
+    const maxLeft = Math.max(12, viewWidth - boxWidth - 12);
+    const minTop = 64;
+    const maxTop = Math.max(64, viewHeight - boxHeight - 82);
+    let posLeft = projX + 16;
+    let posTop = projY - boxHeight * 0.55;
+    if (posLeft + boxWidth > viewWidth - 12) posLeft = projX - boxWidth - 16;
+    if (posTop < 64) posTop = projY + 16;
+    posLeft = T.MathUtils.clamp(posLeft, minLeft, maxLeft);
+    posTop = T.MathUtils.clamp(posTop, minTop, maxTop);
+
+    if (avoidRect) {
+      const gap = 8;
+      const overlaps = (leftVal, topVal) => !(
+        leftVal + boxWidth + gap <= avoidRect.left
+        || leftVal >= avoidRect.right + gap
+        || topVal + boxHeight + gap <= avoidRect.top
+        || topVal >= avoidRect.bottom + gap
+      );
+      if (overlaps(posLeft, posTop)) {
+        const candidates = [
+          [posLeft, T.MathUtils.clamp(avoidRect.bottom + gap, minTop, maxTop)],
+          [posLeft, T.MathUtils.clamp(avoidRect.top - boxHeight - gap, minTop, maxTop)],
+          [T.MathUtils.clamp(avoidRect.right + gap, minLeft, maxLeft), posTop],
+          [T.MathUtils.clamp(avoidRect.left - boxWidth - gap, minLeft, maxLeft), posTop],
+        ];
+        for (const [candLeft, candTop] of candidates) {
+          if (!overlaps(candLeft, candTop)) {
+            posLeft = candLeft;
+            posTop = candTop;
+            break;
+          }
+        }
+      }
+    }
+
+    const finalLeft = Math.round(posLeft);
+    const finalTop = Math.round(posTop);
+    this.overlay.style.transform = `translate3d(${finalLeft}px, ${finalTop}px, 0)`;
+    return {
+      left: finalLeft,
+      top: finalTop,
+      right: finalLeft + boxWidth,
+      bottom: finalTop + boxHeight,
+      width: boxWidth,
+      height: boxHeight,
+    };
+  }
+
+  dispose() {
+    this.group.parent?.remove(this.group);
+    this.ring?.geometry?.dispose?.();
+    this.ring?.material?.dispose?.();
+    this.core?.geometry?.dispose?.();
+    this.core?.material?.dispose?.();
+    this.arrow?.dispose?.();
   }
 }

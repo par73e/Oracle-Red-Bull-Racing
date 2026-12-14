@@ -1,4 +1,5 @@
 import * as T from 'three';
+import { clearReusableGeometry, updateReusableGeometry } from './flow-buffers.js';
 
 const SMOKE_VERT = /* glsl */ `
 attribute vec3 sideDir;
@@ -70,6 +71,7 @@ export class FlowSmoke {
     this.wand.visible = false;
     this.group.add(this.wand);
     this.count = 0;
+    this.vertexCount = 0;
     this.lastKey = null;
   }
 
@@ -83,31 +85,36 @@ export class FlowSmoke {
 
   clear() {
     this.count = 0;
+    this.vertexCount = 0;
     this.lastKey = null;
     this.group.visible = false;
+    if (this.wand) this.wand.visible = false;
+    clearReusableGeometry(this.geometry);
   }
 
   applyResult(result, key = null) {
-    if (!result?.attributes?.position?.length) {
-      this.count = 0;
-      this.lastKey = null;
-      this.group.visible = false;
+    const attrs = result?.attributes;
+    const positionArray = attrs?.position;
+    if (!positionArray?.length || positionArray.length % 3 !== 0 || !(result.lines > 0)) {
+      this.clear();
       return;
     }
-    const next = new T.BufferGeometry();
-    for (const [keyName, array] of Object.entries(result.attributes)) {
-      const itemSize = keyName === 'position' || keyName === 'sideDir' ? 3 : keyName === 'uv' ? 2 : 1;
-      next.setAttribute(keyName, new T.BufferAttribute(array, itemSize));
+    const vertCount = positionArray.length / 3;
+    const expectedSizes = { position: 3, sideDir: 3, uv: 2, lineAlpha: 1 };
+    const updated = updateReusableGeometry(this.geometry, attrs, expectedSizes, vertCount);
+    if (!updated.valid) {
+      this.clear();
+      return;
     }
-    this.geometry.dispose();
-    this.geometry = this.mesh.geometry = next;
-    this.count = result.lines || 0;
+    this.geometry = this.mesh.geometry = updated.geometry;
+    this.count = result.lines;
+    this.vertexCount = updated.vertexCount;
     this.lastKey = key;
-    if (result.rakeOrigin) {
-      const [rx, ry0, ry1, rz] = result.rakeOrigin;
-      const h = Math.max(0.2, ry1 - ry0 + 0.14);
-      this.wand.scale.set(1, h / 1.15, 1);
-      this.wand.position.set(rx, 0.5 * (ry0 + ry1), rz);
+    if (Array.isArray(result.rakeOrigin) && result.rakeOrigin.length === 4 && result.rakeOrigin.every(Number.isFinite)) {
+      const [rakeX, minY, maxY, rakeZ] = result.rakeOrigin;
+      const height = Math.max(0.2, maxY - minY + 0.14);
+      this.wand.scale.set(1, height / 1.15, 1);
+      this.wand.position.set(rakeX, 0.5 * (minY + maxY), rakeZ);
       this.wand.visible = true;
     } else {
       this.wand.visible = false;

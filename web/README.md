@@ -35,17 +35,34 @@ npm run build
 
 ## 双车交互气流与环境（当前实现）
 
-网页以实际物理工况坐标（合成相对来流速度、对地车速、合成来流偏航角、前轮转角、实际 DRS 尾翼开度）统一选场，核心模块为：
+网页采用纯风洞 4 控件物理模型，以实际物理工况坐标（风洞风速 / 对地车速、偏航角、前轮转角、实际 DRS 尾翼开度 `drsCurrent`）统一选场，核心模块为：
 
-- `src/flow-condition.js`：合成相对来流与物理工况坐标计算（自然风与车辆运动按分量合成，零自然风时风向不引入偏航）。
-- `src/flow-catalog.js`：读取 `public/flow/<车型>/display/manifest.json`，进行 SHA-256 校验与缓存、实算节点/已验收插值区间匹配、按动压 $v^2$ 归一化的气动力插值，以及滑块覆盖刻度与最近实算工况引导。
-- `src/flow-jobs.js` & `src/flow-worker.js`：在独立 Web Worker 内基于同一速度场分别为整车、底板与侧箱播种并做 BVH 几何碰撞追踪；DRS 开闭动画期间按实际尾翼姿态平滑过渡。
+- `src/flow-condition.js`：纯风洞工况坐标采集与归一化（兼容旧字段结构，当前纯风洞模式下风洞来流与地面/车轮纯滚动速度同步，偏航角直接对应转台与侧风角）。
+- `src/flow-catalog.js`：读取 `public/flow/<车型>/display/manifest.json`，进行 SHA-256 校验与缓存、实算节点 / 已校验插值区间匹配、按动压 $v^2$ 归一化的气动力插值，以及缺力值节点的邻近/近似兜底。
+- `src/flow-jobs.js` & `src/flow-worker.js`：在独立 Web Worker 内基于同一速度场分别为整车、底板、侧箱、风洞烟雾流、PIV 激光切面与空间虚拟皮托管探针计算几何与采样，并做 BVH 几何碰撞追踪；DRS 开闭动画期间按实际尾翼姿态 `drsCurrent` 平滑过渡。
 
-默认参数为纯风洞 4 控件（风洞风速 / 车速 `180 km/h` 同步纯滚动、偏航角 `0°`、前轮转向 `0°`、DRS 关闭）；风洞转台与侧风流场随偏航角同步旋转，风扇与地面履带响应风洞风速，底栏点击「转向」按 `0° → +18° → -18°` 循环（滑块保持 `1°` 精调）。命中 343 个实算节点与 66 个已校验区间时显示绿色「已求解 CFD / 相邻 CFD 插值」；其余任意转向、±90° 侧风及多参数组合自动基于已求解场、74 档 ±90° 侧风库与单轴差分实时合成（标为蓝色「CFD 组合近似」），保证除静止（`0 km/h`）外任意参数位置均呈现连续流线与气动力。运行 `npm run validate:worker` 可执行完整调度、三层覆盖、碰撞、积分收敛、动压插值与容错回归；打包与校验规则详见 [网页 CFD 工况库说明](../cfd/library/display/README.md)。
+默认参数为纯风洞 4 控件（`RB16B`、风洞场景、左前方 `hero` 机位、风洞风速 / 车速 `180 km/h` 同步纯滚动、偏航角 `0°`、前轮转向 `0°`、DRS 关闭）；风洞转台与侧风流场随偏航角同步旋转，风扇与地面履带响应风洞风速，底栏点击「转向」按 `0° → +18° → -18°` 循环（滑块保持 `1°` 精调）。双车当前共含 **335** 个实算节点（RB16B **167** 个 + RB19 **168** 个，其中每车 10 个核心主干节点已升级为 4 层棱柱边界层精算）与 **50** 个已校验插值区间（RB16B **24** 个 + RB19 **26** 个；RB16B 的 `air-155`、`yaw-m060`、`yaw-m080` 3 个节点暂缺原始 `forces` 字段，运行时按邻近实算/近似兜底）。命中实算节点与已校验区间时显示绿色「已求解 CFD 工况 / 相邻 CFD 工况插值」；其余任意转向、±90° 侧风及多参数组合自动基于已求解场、±90° 侧风库与单轴差分实时合成（标为蓝色「CFD 组合近似」），保证除静止（`0 km/h`）外任意参数位置均呈现连续流线与气动力。打包与校验规则详见 [网页 CFD 工况库说明](../cfd/library/display/README.md)。
 
-场景保留「风洞」「艾尔罗格 Eau Rouge」「纯白影棚」三项。Eau Rouge 默认从谷底车辆后方望向上坡与盲顶，地形来自 SPW 瓦隆地区 LiDAR 高程采样，中心线与路宽来自 TUMFTM 赛道库，树林采用 CC0 三维松树烘焙与分层 LOD；风洞内显示自由外流算例，不包含房间壁面效应，赛道也不代表真实过弯载荷。自由观察时 `WASD` 移动、`Q`/空格上升、`E` 下降、`Shift` 加速。
+场景共 **6 项**：2 个实验环境（「风洞」「纯白影棚」）与 4 条 F1 实景赛道（「斯帕 · 艾尔罗格 Eau Rouge」「蒙扎 · 主大直道」「银石 · 高速 S 弯」「摩纳哥 · 发卡弯」）。Eau Rouge 默认从谷底车辆后方望向上坡与盲顶，地形来自 SPW 瓦隆地区 LiDAR 高程采样，中心线与路宽来自 TUMFTM 赛道库，树林采用 CC0 三维松树烘焙与分层 LOD；蒙扎、银石、摩纳哥按真实弯道几何与路宽比例重建并与经典弯道剧本联动。风洞内显示自由外流算例，不包含房间壁面效应，赛道也不代表真实过弯载荷。自由观察时 `WASD` 移动、`Q`/空格上升、`E` 下降、`Shift` 加速。
 
-> 以下章节保留 2026-11-10 至 2026-11-12 的阶段演进记录（旧单轴叠加与各层独立细场脚本仅作历史复现保留，不再用于当前线上运行时）。
+## 统一验证入口（只读回归与浏览器 E2E）
+
+以下脚本均为**只读验证**，不会改写 `docs/research/` 下受版本追踪的报告文件：
+
+- `npm run validate:all`：综合只读验证入口，顺序执行 `validate:worker`、`validate:compare`、`validate:expansion`、`validate:experiments`、`validate:slice-diff`、`validate:probe-controller`、`validate:circuits`、`validate:spa`。
+- `npm run validate:worker`：流场任务调度、manifest 校验、三层流线覆盖、BVH 碰撞、动压插值与容错回归。
+- `npm run validate:compare`：双车 180 km/h 工程量级标定锚点、DRS 减阻、速度与 ±90° 偏航极曲线有限性检查。
+- `npm run validate:expansion`：Worker 烟雾耙、PIV 速度/涡量切片与虚拟皮托管探针（含近壁 marching）回归。
+- `npm run validate:experiments`：`#aero=` 工况快照 URL hash 编解码白名单校验、畸形/未知版本拒绝与四轴离散自动扫参取消检查。
+- `npm run validate:slice-diff`：卷帘 PIV 速度差分（`metric=delta`、±20 m/s 红正蓝负、异网格物理坐标重采样、掩码取交、旧帧拒绝与双车 Worker 实算）检查。
+- `npm run validate:probe-controller`：单/双车探针控制器状态、停风清理与恢复逻辑回归。
+- `npm run validate:circuits`：蒙扎、银石、摩纳哥三条 F1 赛道的路宽边界、弯道曲率与转向符号及四轮接地检查。
+- `npm run validate:spa`：斯帕 Eau Rouge 赛道场景列表（6 场景）、道路连续性、四轮接地与路面穿插检查。
+- `PLAYWRIGHT_MODULE=<path-to-playwright-esm> npm run validate:e2e`：可复用只读浏览器 E2E 验证（使用外部已安装的 Playwright，不向仓库新增依赖或硬编码本机路径；默认自启隔离本地服务于 `E2E_PORT=59444`，每个用例使用独立浏览器上下文，覆盖 180 km/h 烟雾重复显示、探针钉住 `180→0→180` 恢复、切车阻断 `rb19.web.glb` 回滚、390px/320px 按钮中心可点、`flowDensity=0` 进入 `idle`、双车卷帘进入与退出、极曲线负值与指针/键盘交互、`#studio-reset` 复位、清单失败回滚与 `#retry` 重试、同车基准独立、自动扫参手动停止、分享链接不污染 `localStorage`、双探针停风恢复、差分切片变动/退出及 2K 摄影导出复原）。
+
+> 注意：`validate:assets`、`validate:motion`、`validate:mechanisms`、`validate:flow-geometry` 属于资产与机构建档检查，运行后会覆写 `docs/research/*.json` 受追踪报告，未计划更新报告时请勿随手运行；`validate:airflow`、`validate:underbody`、`validate:sidepod`、`validate:rolling`、`validate:sweep` 仅保留作 2026-11-10 至 2026-11-12 历史单轴脚本复现。
+
+> 以下章节保留 2026-11-10 至 2026-11-12 的阶段演进记录（旧独立自然风、旧单轴叠加与旧三场景说明仅作历史留档，不再代表当前线上实现）。
 
 ## 2026-11-10 验收补充
 
