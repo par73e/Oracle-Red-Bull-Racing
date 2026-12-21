@@ -3,11 +3,11 @@
 // while wake stagnation (ratio < 1) and suction acceleration (ratio > 1) stand out clearly.
 
 const DIVERGING_STOPS = [
-  [0.55, 0x2b / 255, 0x4c / 255, 0xe0 / 255], // #2b4ce0 cobalt blue (strong wake / stagnation)
-  [0.85, 0x34 / 255, 0x98 / 255, 0xe8 / 255], // #3498e8 vivid sky blue (decelerated zone)
-  [1.00, 0xc4 / 255, 0xdc / 255, 0xe6 / 255], // #c4dce6 calm cool ice (freestream)
-  [1.08, 0xf5 / 255, 0x9e / 255, 0x3d / 255], // #f59e3d vivid warm amber (acceleration)
-  [1.22, 0xeb / 255, 0x3b / 255, 0x26 / 255], // #eb3b26 vermilion red (peak suction)
+  [0.55, 0x43 / 255, 0x63 / 255, 0xa7 / 255],
+  [0.85, 0x6e / 255, 0x9f / 255, 0xc0 / 255],
+  [1.00, 0xc8 / 255, 0xd4 / 255, 0xdb / 255],
+  [1.08, 0xd1 / 255, 0xa0 / 255, 0x73 / 255],
+  [1.22, 0xc5 / 255, 0x5c / 255, 0x4c / 255],
 ];
 
 export function sampleFlowSpeedRgb(ratio, out, offset = 0) {

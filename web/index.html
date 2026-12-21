@@ -48,7 +48,7 @@
     </div>
     <div id="tour-badge" class="tour-badge stage-overlay" hidden>
       <span class="tour-dot" aria-hidden="true"></span>
-      <span>展厅电影巡航中 · 拖动或按键随时接管</span>
+      <span><b id="tour-guide-title">展厅电影巡航中</b><small>拖动或按键随时接管</small></span>
       <button id="tour-stop-btn" type="button" class="chip">退出</button>
     </div>
     <div id="first-load-veil" class="first-load-veil is-hidden" aria-live="polite">
@@ -303,10 +303,27 @@
         </div>
 
         <div class="control-group">
+          <div class="switch-row">
+            <span id="surface-pressure-toggle-label">车身表面压力图</span>
+            <button id="surface-pressure-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="surface-pressure-toggle-label"><i aria-hidden="true"></i></button>
+          </div>
+          <p id="surface-pressure-detail" class="mini-note">基于 180 km/h、0°、DRS 关的 OpenFOAM 壁面 p 场。点击热点可聚焦局部压力分布。</p>
+        </div>
+
+        <div class="control-group">
+          <div class="switch-row">
+            <span id="vortex-toggle-label">三维涡核骨架</span>
+            <button id="vortex-toggle" type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="vortex-toggle-label"><i aria-hidden="true"></i></button>
+          </div>
+          <p id="vortex-detail" class="mini-note">从 OpenFOAM 速度场有限差分得到的受控涡量骨架，默认仅显示少量主涡。</p>
+        </div>
+
+        <div class="control-group">
           <div class="label-row"><span>双车 3D 实时对照</span></div>
           <div class="compare-actions">
             <button id="compare-swap-btn" type="button" class="chip">瞬切对比车型</button>
             <button id="compare-curtain-btn" type="button" class="chip" aria-pressed="false">左右实时卷帘</button>
+            <button id="compare-difference-btn" type="button" class="chip" title="进入同工况双车差值透镜">差值透镜</button>
           </div>
           <div class="compare-actions compare-baseline-actions">
             <button id="baseline-pin" type="button" class="chip" aria-pressed="false" title="固定当前工况为同车基准并进入左右卷帘对比">固定同车基准</button>
@@ -343,6 +360,23 @@
             </select>
             <button id="experiment-toggle" type="button" class="chip" aria-pressed="false">开始扫参</button>
           </div>
+        </div>
+
+        <div class="control-group">
+          <div class="label-row"><span>CFD 气动工况包络</span><output id="envelope-value">下压力</output></div>
+          <div class="explore-inline">
+            <select id="envelope-metric" class="compact-select" aria-label="工况包络指标">
+              <option value="downforce">下压力</option>
+              <option value="drag">空气阻力</option>
+              <option value="ld">升阻比</option>
+            </select>
+            <button id="envelope-toggle" type="button" class="chip" aria-pressed="false">打开包络</button>
+          </div>
+          <div id="envelope-container" class="envelope-container" hidden>
+            <canvas id="envelope-canvas" width="340" height="188" aria-label="速度与偏航角气动工况包络图"></canvas>
+            <p id="envelope-detail" class="mini-note" aria-live="polite">等待 CFD 清单</p>
+          </div>
+          <p class="mini-note">点击单元即可回写风洞风速与偏航角。边框明度表示 CFD 来源等级。</p>
         </div>
 
         <div class="control-group">

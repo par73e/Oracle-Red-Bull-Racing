@@ -191,18 +191,18 @@ export function tuneCarMaterial(id, m, cache, maxAnisotropy = 8) {
   let out = m;
   if (SATIN_PAINT_MATS.has(name)) {
     out = upgradeToPhysical(m, {
-      roughness: 0.52,
+      roughness: 0.46,
       metalness: 0.0,
-      clearcoat: 0.18,
-      clearcoatRoughness: 0.38,
+      clearcoat: 0.28,
+      clearcoatRoughness: 0.28,
       envMapIntensity: 1.0,
     });
   } else if (BARE_CARBON_MATS.has(name)) {
     out = upgradeToPhysical(m, {
-      roughness: 0.34,
+      roughness: 0.31,
       metalness: 0.0,
-      clearcoat: 0.85,
-      clearcoatRoughness: 0.10,
+      clearcoat: 0.78,
+      clearcoatRoughness: 0.12,
       envMapIntensity: 1.15,
     });
     if (out.normalMap && out.normalScale) out.normalScale.multiplyScalar(0.6);

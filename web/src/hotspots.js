@@ -52,13 +52,14 @@ export const AERO_HOTSPOTS = [
 ];
 
 export class AeroHotspots {
-  constructor(parent, layerEl, cardEl, { getModel, onSelect, onToggleDrs }) {
+  constructor(parent, layerEl, cardEl, { getModel, onSelect, onToggleDrs, onClear }) {
     this.parent = parent;
     this.layer = layerEl;
     this.card = cardEl;
     this.getModel = typeof getModel === 'function' ? getModel : () => 'rb16b';
     this.onSelect = onSelect;
     this.onToggleDrs = onToggleDrs;
+    this.onClear = onClear;
     this.enabled = false;
     this.activeId = null;
     this.buttons = new Map();
@@ -92,6 +93,7 @@ export class AeroHotspots {
     this.activeId = null;
     for (const btn of this.buttons.values()) btn.classList.remove('is-active');
     if (this.card) this.card.hidden = true;
+    this.onClear?.();
   }
 
   select(id, currentModel = null) {

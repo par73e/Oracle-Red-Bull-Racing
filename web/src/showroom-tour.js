@@ -5,19 +5,19 @@ const SEGMENTS = [
     duration: 7.0,
     startPos: [5.3, 2.3, 6.4], endPos: [4.2, 1.45, 5.1],
     startTarget: [0, 0.56, 0], endTarget: [0, 0.48, 0.2],
-    state: t => ({ groundSpeed: Math.round((180 + 100 * t) / 5) * 5, windAngle: 0, steer: 0, drs: 0 }),
+    state: t => ({ groundSpeed: Math.round((180 + 100 * t) / 5) * 5, windAngle: 0, steer: 0, drs: 0, guide: '前翼来流与车身总负荷', focusRegion: 'front-wing' }),
   },
   {
     duration: 6.5,
     startPos: [4.2, 1.45, 5.1], endPos: [2.8, 0.98, 3.3],
     startTarget: [0, 0.48, 0.2], endTarget: [0.06, 0.38, 1.15],
-    state: t => ({ groundSpeed: 240, windAngle: 0, steer: Math.round(Math.sin(t * Math.PI) * 14), drs: 0 }),
+    state: t => ({ groundSpeed: 240, windAngle: 0, steer: Math.round(Math.sin(t * Math.PI) * 14), drs: 0, guide: '侧箱下切与前轮乱流管理', focusRegion: 'sidepod' }),
   },
   {
     duration: 6.5,
     startPos: [2.9, 1.55, -3.8], endPos: [1.85, 1.48, -4.35],
     startTarget: [0, 0.82, -1.9], endTarget: [0, 0.94, -2.4],
-    state: t => ({ groundSpeed: 310, windAngle: 0, steer: 0, drs: t > 0.22 && t < 0.82 ? 1 : 0 }),
+    state: t => ({ groundSpeed: 310, windAngle: 0, steer: 0, drs: t > 0.22 && t < 0.82 ? 1 : 0, guide: '尾翼 DRS 与阻力释放', focusRegion: 'rear-wing' }),
   },
   {
     duration: 7.5,
@@ -28,13 +28,15 @@ const SEGMENTS = [
       windAngle: Math.round((Math.sin(t * Math.PI * 2) * 25) / 5) * 5,
       steer: 0,
       drs: 0,
+      guide: '偏航下的底板稳定性',
+      focusRegion: 'floor',
     }),
   },
   {
     duration: 6.5,
     startPos: [6.8, 0.95, 1.2], endPos: [5.0, 2.45, 6.1],
     startTarget: [0, 0.42, 0], endTarget: [0, 0.56, 0],
-    state: () => ({ groundSpeed: 180, windAngle: 0, steer: 0, drs: 0 }),
+    state: () => ({ groundSpeed: 180, windAngle: 0, steer: 0, drs: 0, guide: '扩散器尾迹与整车回到基准', focusRegion: 'diffuser' }),
   },
 ];
 
@@ -86,7 +88,7 @@ export class ShowroomTour {
     this.onPose?.(_a, _ta);
 
     const patch = seg.state(raw);
-    const key = `${patch.groundSpeed}|${patch.windAngle}|${patch.steer}|${patch.drs}`;
+    const key = `${patch.groundSpeed}|${patch.windAngle}|${patch.steer}|${patch.drs}|${patch.guide || ''}`;
     if (key !== this.lastPatchKey) {
       this.lastPatchKey = key;
       this.onState?.(patch);

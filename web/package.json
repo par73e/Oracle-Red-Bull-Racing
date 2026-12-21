@@ -22,13 +22,14 @@
     "validate:worker": "node scripts/check-flow-jobs.mjs && node scripts/check-display-flow.mjs && node scripts/check-flow-worker.mjs",
     "validate:compare": "node scripts/check-aero-compare.mjs",
     "validate:expansion": "node scripts/check-expansion-features.mjs",
+    "validate:overlays": "node scripts/check-analysis-overlays.mjs",
     "validate:experiments": "node scripts/check-experiments.mjs",
     "validate:slice-diff": "node scripts/check-slice-difference.mjs",
     "validate:probe-controller": "node scripts/check-probe-controller.mjs",
     "validate:circuits": "node scripts/check-circuits.mjs",
     "validate:spa": "node scripts/check-spa.mjs && node scripts/check-spa-surfaces.mjs",
     "validate:e2e": "node scripts/check-studio-e2e.mjs",
-    "validate:all": "npm run validate:worker && npm run validate:compare && npm run validate:expansion && npm run validate:experiments && npm run validate:slice-diff && npm run validate:probe-controller && npm run validate:circuits && npm run validate:spa"
+    "validate:all": "npm run validate:worker && npm run validate:compare && npm run validate:expansion && npm run validate:overlays && npm run validate:experiments && npm run validate:slice-diff && npm run validate:probe-controller && npm run validate:circuits && npm run validate:spa"
   },
   "dependencies": {
     "three": "0.187.0",

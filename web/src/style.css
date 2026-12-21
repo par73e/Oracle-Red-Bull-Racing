@@ -2640,6 +2640,23 @@ dialog p:last-child {
   font-weight: 600;
 }
 
+.tour-badge > span:not(.tour-dot) {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.tour-badge > span b {
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.tour-badge > span small {
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 500;
+}
+
 .tour-dot {
   width: 7px;
   height: 7px;
@@ -3039,4 +3056,49 @@ dialog p:last-child {
   fill: var(--accent-bright);
   stroke: var(--dot-stroke);
   stroke-width: 1;
+}
+
+/* Restrained analytical overlays */
+.drawer .control-group {
+  border-top-color: rgba(255, 255, 255, 0.07);
+}
+
+.drawer .mini-note {
+  color: color-mix(in srgb, var(--text-muted) 92%, transparent);
+}
+
+.envelope-container {
+  margin-top: 10px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  background: rgba(3, 7, 11, 0.28);
+  border-radius: 8px;
+}
+
+.envelope-container canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  cursor: crosshair;
+}
+
+.envelope-container .mini-note {
+  margin: 7px 0 0;
+  min-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+#compare-difference-btn[aria-pressed="true"] {
+  color: var(--selected-text);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+[data-slice-metric="vorticity"][aria-pressed="true"] {
+  color: #d8e6ef;
+}
+
+.slice-delta-legend .slice-delta-bar i {
+  background: linear-gradient(90deg, #527fe8, #b9c5cb 50%, #df6a52);
 }

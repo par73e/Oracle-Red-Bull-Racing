@@ -15,6 +15,9 @@ import { ShowroomTour } from './showroom-tour.js';
 import { capturePhoto2K, getPhotoOptions, resolvePhotoDimensions } from './photo-capture.js';
 import { AeroAudio } from './aero-audio.js';
 import { AeroHotspots } from './hotspots.js';
+import { createAeroEnvelope } from './aero-envelope.js';
+import { createSurfacePressureOverlay } from './surface-pressure.js';
+import { VortexCoreOverlay } from './vortex-core.js';
 import { Environments, isTrackEnvironment } from './environments.js';
 import { createSpaShadowGeometry } from './spa-scene.js';
 import { createMonzaShadowGeometry } from './monza-scene.js';
@@ -113,6 +116,8 @@ loader.setMeshoptDecoder(MeshoptDecoder);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color('#11161d');
 const camera = new THREE.PerspectiveCamera(34, 1, .025, 700);
+let surfacePressure = null;
+let vortexCore = null;
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(devicePixelRatio, innerWidth < 620 ? 1.25 : 1.5));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -208,6 +213,14 @@ carTurntable.name = 'CAR_TURNTABLE';
 scene.add(carTurntable);
 
 const flowMaterial = makeFlowMaterial();
+surfacePressure = createSurfacePressureOverlay({
+  parent: carTurntable,
+  detailEl: $('surface-pressure-detail'),
+});
+vortexCore = new VortexCoreOverlay({
+  parent: carTurntable,
+  detailEl: $('vortex-detail'),
+});
 const aeroAudio = new AeroAudio();
 const studioExt = {
   flowStyle: 'lines',
@@ -224,6 +237,8 @@ let primaryProbeIsPeer = false;
 let baselineState = null;
 let baselineSpin = 0;
 let pendingSnapshotProbe = null;
+let aeroEnvelope = null;
+const CAMERA_TRANSITION_MS = 760;
 
 function isPeerStillCondition() {
   if (baselineState) return baselineState.speed <= 0 && baselineState.wheelSpeedMps <= 0;
@@ -1414,8 +1429,8 @@ const SCENE_META = {
 function applyFlowMaterialForEnvironment(name) {
   const isStudio = name === 'studio';
   flowMaterial.blending = isStudio ? THREE.NormalBlending : THREE.AdditiveBlending;
-  flowMaterial.uniforms.opacity.value = isStudio ? 0.84 : 0.54;
-  flowMaterial.uniforms.brightness.value = isStudio ? 0.78 : 1.0;
+  flowMaterial.uniforms.opacity.value = isStudio ? 0.72 : 0.62;
+  flowMaterial.uniforms.brightness.value = isStudio ? 0.90 : 1.08;
   flowMaterial.needsUpdate = true;
   const smokeOpacity = name === 'wind' ? 0.48 : 0.40;
   mainSession?.setSmokeOpacity(smokeOpacity);
@@ -1615,6 +1630,9 @@ function showState() {
   syncAllRangeFills();
   updateForcesDisplay();
   updateCoverageGuidance();
+  aeroEnvelope?.sync(getMainCatalog(), state);
+  surfacePressure?.setCondition(state);
+  vortexCore?.setCondition(state);
   saveState();
 }
 
@@ -1775,6 +1793,8 @@ async function loadModel(id, { preserveCamera = false } = {}) {
     mainForcesMemo.invalidate();
     lastForcesKey = '';
     lastCoverageKey = '';
+    surfacePressure?.setCar(id);
+    vortexCore?.setCar(id);
     setEnvironment(state.environment, { preserveCamera, fromScenario: true });
     showState();
     state.spin = 0;
@@ -1908,7 +1928,7 @@ function clearScenarioBanner() {
 // Active rail dots & collapsed quick-close tool pills
 function updateActiveToolIndicators() {
   const flowActive = studioExt.flowStyle === 'smoke';
-  const analysisActive = Boolean(studioExt.sliceEnabled || probeCtrl?.enabled || aeroHotspots?.enabled || curtainCompare?.active || baselineState);
+  const analysisActive = Boolean(studioExt.sliceEnabled || probeCtrl?.enabled || aeroHotspots?.enabled || surfacePressure?.enabled || vortexCore?.enabled || curtainCompare?.active || baselineState);
   const exploreActive = Boolean(showroomTour?.active || experimentCtrl?.experimentActive);
   document.querySelector('.rail-button[data-panel="flow"]')?.classList.toggle('has-active', flowActive);
   document.querySelector('.rail-button[data-panel="analysis"]')?.classList.toggle('has-active', analysisActive);
@@ -1926,6 +1946,8 @@ function updateActiveToolIndicators() {
   if (studioExt.sliceEnabled) items.push({ id: 'slice', label: `PIV ${studioExt.sliceAxis.toUpperCase()} 切面`, panel: 'analysis', off: () => setSliceEnabled(false) });
   if (probeCtrl?.enabled) items.push({ id: 'probe', label: probeCtrl.primary.pinned || probeCtrl.secondary.pinned ? '皮托管探针 (已钉住)' : '皮托管探针', panel: 'analysis', off: () => setProbeEnabled(false) });
   if (aeroHotspots?.enabled) items.push({ id: 'hotspots', label: '气动热点', panel: 'analysis', off: () => setHotspotsEnabled(false) });
+  if (surfacePressure?.enabled) items.push({ id: 'surface-pressure', label: '表面压力图', panel: 'analysis', off: () => setSurfacePressureEnabled(false) });
+  if (vortexCore?.enabled) items.push({ id: 'vortex-core', label: '三维涡核', panel: 'analysis', off: () => setVortexCoreEnabled(false) });
   if (!items.length) {
     pillsEl.hidden = true;
     pillsEl.innerHTML = '';
@@ -2082,6 +2104,31 @@ const aeroCompare = new AeroCompare({
   },
 });
 
+aeroEnvelope = createAeroEnvelope({
+  container: $('envelope-container'),
+  canvas: $('envelope-canvas'),
+  detail: $('envelope-detail'),
+  metricSelect: $('envelope-metric'),
+  getCatalog: getMainCatalog,
+  onSelect: (speed, yaw) => {
+    stopManualExperiment();
+    showroomTour.stop();
+    state.groundSpeed = THREE.MathUtils.clamp(Math.round(speed / 5) * 5, 0, 350);
+    state.windAngle = THREE.MathUtils.clamp(Math.round(yaw / 5) * 5, -90, 90);
+    state.flow = true;
+    showState();
+  },
+});
+
+$('envelope-toggle')?.addEventListener('click', event => {
+  event.stopPropagation();
+  const next = !aeroEnvelope.enabled;
+  aeroEnvelope.setEnabled(next);
+  $('envelope-toggle')?.setAttribute('aria-pressed', String(next));
+  $('envelope-toggle').textContent = next ? '关闭包络' : '打开包络';
+  if (next) aeroEnvelope.sync(getMainCatalog(), state);
+});
+
 let peerLoadSerial = 0;
 let curtainSwapped = false;
 
@@ -2135,6 +2182,7 @@ const curtainCompare = new CurtainCompare({
   onExit: () => {
     $('app')?.classList.remove('is-curtain-mode', 'curtain-tools-open');
     $('compare-curtain-tools')?.setAttribute('aria-pressed', 'false');
+    $('compare-difference-btn')?.setAttribute('aria-pressed', 'false');
     disposePeerSession();
     sliceCoord.onCurtainExit();
     const currentModel = getMainModel();
@@ -2278,6 +2326,16 @@ $('compare-swap-btn')?.addEventListener('click', async e => {
   }
 });
 $('compare-curtain-btn')?.addEventListener('click', () => { startCurtainSession().catch(() => {}); });
+$('compare-difference-btn')?.addEventListener('click', async event => {
+  event.stopPropagation();
+  const button = event.currentTarget;
+  button.setAttribute('aria-pressed', 'true');
+  if (!curtainCompare.active || baselineState) await startCurtainSession();
+  setCurtainToolsOpen(true);
+  setSliceEnabled(true);
+  sliceCoord.setMetric('delta');
+  setPanel('analysis');
+});
 $('popover-curtain-btn')?.addEventListener('click', e => {
   e.stopPropagation();
   startCurtainSession().catch(() => {});
@@ -2353,11 +2411,15 @@ const showroomTour = new ShowroomTour({
   },
   onState: patch => {
     Object.assign(state, patch);
+    if (patch.guide && $('tour-guide-title')) $('tour-guide-title').textContent = patch.guide;
+    if (patch.focusRegion) surfacePressure?.focusRegion(patch.focusRegion);
     showState();
   },
   onStop: () => {
     $('tour-toggle')?.setAttribute('aria-checked', 'false');
     if ($('tour-badge')) $('tour-badge').hidden = true;
+    if ($('tour-guide-title')) $('tour-guide-title').textContent = '展厅电影巡航中';
+    surfacePressure?.clearFocus();
     updateActiveToolIndicators();
   },
 });
@@ -2632,9 +2694,12 @@ const aeroHotspots = new AeroHotspots(carTurntable, $('hotspot-layer'), $('hotsp
   getModel: () => state.model,
   onSelect: spot => {
     showroomTour.stop();
+    surfacePressure?.focusRegion(spot.id);
+    state.flow = true;
     flyCameraTo(spot.camera);
   },
   onToggleDrs: () => toggleDrs(),
+  onClear: () => surfacePressure?.clearFocus(),
 });
 function setHotspotsEnabled(enabled, { autoCollapse = false } = {}) {
   const next = Boolean(enabled);
@@ -2645,6 +2710,25 @@ function setHotspotsEnabled(enabled, { autoCollapse = false } = {}) {
 }
 $('hotspots-toggle')?.addEventListener('click', () => setHotspotsEnabled(!aeroHotspots.enabled, { autoCollapse: true }));
 
+function setSurfacePressureEnabled(enabled, { autoCollapse = false } = {}) {
+  const next = Boolean(enabled);
+  surfacePressure?.setEnabled(next, state.model);
+  $('surface-pressure-toggle')?.setAttribute('aria-checked', String(next));
+  if (next) surfacePressure?.setCondition(state);
+  if (next && autoCollapse) setPanel(null);
+  updateActiveToolIndicators();
+}
+$('surface-pressure-toggle')?.addEventListener('click', () => setSurfacePressureEnabled(!surfacePressure?.enabled, { autoCollapse: false }));
+
+function setVortexCoreEnabled(enabled, { autoCollapse = false } = {}) {
+  const next = Boolean(enabled);
+  vortexCore?.setEnabled(next, state.model);
+  $('vortex-toggle')?.setAttribute('aria-checked', String(next));
+  if (next && autoCollapse) setPanel(null);
+  updateActiveToolIndicators();
+}
+$('vortex-toggle')?.addEventListener('click', () => setVortexCoreEnabled(!vortexCore?.enabled, { autoCollapse: false }));
+
 async function resetToInitialState({ resetModel = false } = {}) {
   stopManualExperiment();
   experimentCtrl.clearUrlHash();
@@ -2654,6 +2738,8 @@ async function resetToInitialState({ resetModel = false } = {}) {
   setSliceEnabled(false);
   setProbeEnabled(false);
   setHotspotsEnabled(false);
+  setSurfacePressureEnabled(false);
+  setVortexCoreEnabled(false);
   setFlowStyle('lines');
   clearScenarioBanner();
   unpinForcesPopover();
@@ -2772,6 +2858,10 @@ function renderSceneFrame(w, h, underCar) {
       if (peerSession.contactShadow) peerSession.contactShadow.visible = showIndoorShadow && !isMain;
       mainSession.applyFlowVis(mainVis, isMain);
       peerSession.applyFlowVis(peerVis, !isMain);
+      surfacePressure?.setGroupVisible(state.model, isMain);
+      vortexCore?.setGroupVisible(state.model, isMain);
+      surfacePressure?.setGroupVisible(peerSession.carId, !isMain);
+      vortexCore?.setGroupVisible(peerSession.carId, !isMain);
     };
 
     renderer.setScissorTest(true);
@@ -2793,11 +2883,21 @@ function renderSceneFrame(w, h, underCar) {
     if (peerSession.contactShadow) peerSession.contactShadow.visible = false;
     mainSession.applyFlowVis(mainVis, true);
     peerSession.applyFlowVis(peerVis, true);
+    surfacePressure?.setGroupVisible(state.model, true);
+    vortexCore?.setGroupVisible(state.model, true);
+    surfacePressure?.setGroupVisible(peerSession.carId, false);
+    vortexCore?.setGroupVisible(peerSession.carId, false);
   } else {
     if (peerModel) peerModel.visible = false;
     if (mainSession?.contactShadow) mainSession.contactShadow.visible = showIndoorShadow;
     if (peerSession?.contactShadow) peerSession.contactShadow.visible = false;
     mainSession?.setSliceVisible(mainSliceWant);
+    surfacePressure?.setGroupVisible(state.model, true);
+    vortexCore?.setGroupVisible(state.model, true);
+    if (peerSession?.carId) {
+      surfacePressure?.setGroupVisible(peerSession.carId, false);
+      vortexCore?.setGroupVisible(peerSession.carId, false);
+    }
     renderer.render(scene, camera);
   }
 }
@@ -2807,7 +2907,7 @@ renderer.setAnimationLoop(now => {
   lastTime = now;
   let cameraSettled = false;
   if (transition) {
-    const t = Math.min((now - transition.start) / 850, 1);
+    const t = Math.min((now - transition.start) / CAMERA_TRANSITION_MS, 1);
     const ease = t * t * (3 - 2 * t);
     camera.position.lerpVectors(transition.position, transition.endPosition, ease);
     orbit.target.lerpVectors(transition.target, transition.endTarget, ease);
@@ -2935,6 +3035,11 @@ window.aeroStudio = {
       probeSecondaryPinned: probeCtrl.secondary.pinned,
       probeHistoryCount: probeCtrl.history.length,
       hotspotsEnabled: aeroHotspots.enabled,
+      surfacePressureEnabled: Boolean(surfacePressure?.enabled),
+      surfacePressureCar: surfacePressure?.activeCar || null,
+      surfacePressureRegion: surfacePressure?.activeRegion || null,
+      vortexCoreEnabled: Boolean(vortexCore?.enabled),
+      vortexCoreCar: vortexCore?.activeCar || null,
       tourActive: showroomTour.active,
       audioEnabled: aeroAudio.enabled,
       curtainActive: curtainCompare.active,
